@@ -19,7 +19,7 @@ with st.sidebar:
     st.header("📂 কোড ফাইল আপলোড")
     uploaded_file = st.file_uploader(
         "বিশ্লেষণের জন্য কোড ফাইল দিন", 
-        type=["py", "js", "html", "css", "json", "txt", "cpp", "java", "ts"]
+        type=["py", "js", "html", "css", "json", "txt", "cpp", "java", "ts", "jpg", "png"]
     )
     uploaded_code_context = ""
     if uploaded_file is not None:
