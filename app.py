@@ -5,7 +5,7 @@ from ddgs import DDGS
 from google import genai
 from google.genai import types
 
-# ১. Render এবং Streamlit উভয় জায়গা থেকেই API Key নেওয়ার ব্যবস্থা
+# ১. Render এবং Streamlit উভয় জায়গা থেকেই API Key নেওয়ার ব্যবস্থা (বাড়তি স্পেস/কোটেশন পরিষ্কার সহ)
 raw_key = os.environ.get("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
 API_KEY = raw_key.strip().strip('"').strip("'")
 client = genai.Client(api_key=API_KEY)
@@ -79,15 +79,27 @@ if user_input := st.chat_input("আপনার যেকোনো জটিল 
         with st.spinner("Carbon AI গভীরভাবে চিন্তা করছে এবং টুলস ব্যবহার করে কাজ যাচাই করছে..."):
             chat_history = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages])
             
-            response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=chat_history,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    tools=carbon_tools,
-                    temperature=0.2,
+            # প্রধান মডেল ব্যস্ত থাকলে অটোমেটিক ব্যাকআপ মডেলে সুইচ করার ব্যবস্থা
+            try:
+                response = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=chat_history,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        tools=carbon_tools,
+                        temperature=0.2,
+                    )
                 )
-            )
+            except Exception:
+                response = client.models.generate_content(
+                    model="gemini-3.0-flash",
+                    contents=chat_history,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        tools=carbon_tools,
+                        temperature=0.2,
+                    )
+                )
             
             final_answer = response.text
             st.markdown(final_answer)
