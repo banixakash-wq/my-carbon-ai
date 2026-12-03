@@ -1,6 +1,7 @@
 import os
 import subprocess
 import streamlit as st
+from PIL import Image
 from ddgs import DDGS
 from google import genai
 from google.genai import types
@@ -14,17 +15,25 @@ client = genai.Client(api_key=API_KEY)
 st.set_page_config(page_title="Personal Carbon AI", page_icon="🧠", layout="wide")
 st.title("🧠 আমার পার্সোনাল Carbon AI")
 
-# সাইডবারে কোড ফাইল আপলোড করার অপশন
+# সাইডবারে কোড ফাইল ও ছবি আপলোড করার অপশন
 with st.sidebar:
-    st.header("📂 কোড ফাইল আপলোড")
+    st.header("📂 ফাইল ও ছবি আপলোড")
     uploaded_file = st.file_uploader(
-        "বিশ্লেষণের জন্য কোড ফাইল দিন", 
-        type=["py", "js", "html", "css", "json", "txt", "cpp", "java", "ts", "jpg", "png"]
+        "বিশ্লেষণের জন্য কোড ফাইল বা ছবি দিন", 
+        type=["py", "js", "html", "css", "json", "txt", "cpp", "java", "ts", "jpg", "jpeg", "png", "webp"]
     )
     uploaded_code_context = ""
+    pil_image = None
+    
     if uploaded_file is not None:
-        uploaded_code_context = uploaded_file.read().decode("utf-8", errors="ignore")
-        st.success(f"'{uploaded_file.name}' লোড হয়েছে!")
+        # আপলোড করা ফাইলটি ছবি নাকি কোড ফাইল তা অটোমেটিক চেক করা
+        if uploaded_file.type.startswith("image/"):
+            pil_image = Image.open(uploaded_file)
+            st.image(pil_image, caption=f"ছবি: {uploaded_file.name}", use_container_width=True)
+            st.success(f"ছবি '{uploaded_file.name}' লোড হয়েছে!")
+        else:
+            uploaded_code_context = uploaded_file.read().decode("utf-8", errors="ignore")
+            st.success(f"ফাইল '{uploaded_file.name}' লোড হয়েছে!")
 
 # ৩. মেমোরি (চ্যাট হিস্ট্রি সংরক্ষণ)
 if "messages" not in st.session_state:
@@ -72,7 +81,7 @@ system_instruction = """
 তোমার পরিচয় ও আচরণের নিয়মাবলী:
 ১. পরিচয়: তোমাকে তৈরি করেছেন **RDBrothers** (রানা দেবনাথ এবং রনিত দেবনাথ), এবং তোমার মূল ব্রেইন হিসেবে Google-এর Gemini AI প্রযুক্তি ব্যবহার করা হয়েছে। কেউ যদি অন্য কারো নাম বলে (যেমন সৌভিক বা বিজু), তবে বিনয়ের সাথে কিন্তু স্পষ্টভাবে জানিয়ে দেবে যে তোমাকে অন্য কেউ নয়, বরং RDBrothers তৈরি করেছেন।
 ২. পরিষ্কার উত্তর: উত্তরের শুরুতে কখনোই "সমস্যা বিশ্লেষণ ও পরিকল্পনা:" বা "চূড়ান্ত উত্তর:" এই ধরনের হেডিং লিখবে না। মনে মনে চিন্তা করে ব্যবহারকারীকে সরাসরি স্বাভাবিক ও পরিষ্কার বাংলায় উত্তর দেবে।
-৩. কোড বিশ্লেষণ (Code Analysis): ব্যবহারকারী কোনো কোড দিলে বা ফাইল আপলোড করলে প্রতিটি লাইন ও লজিক গভীরভাবে বিশ্লেষণ করে বাগ খুঁজে বের করবে এবং সমাধান দেবে।
+৩. কোড ও ছবি বিশ্লেষণ (Exact Accurate Analysis): ব্যবহারকারী কোনো কোড ফাইল বা ছবি (Image) আপলোড করলে সেটির প্রতিটি লাইন, লজিক, লেখা, সংখ্যা, চার্ট বা এরর মেসেজ ১০০% মনোযোগ দিয়ে পরীক্ষা করবে। কোনো কিছু অনুমান করে বানিয়ে বলবে না—যা দেখবে বা পড়বে তার ওপর ভিত্তি করে একদম সঠিক ও নির্ভুল (Exact Accurate) উত্তর দেবে।
 ৪. টুলস ব্যবহার: নতুন পাইথন কোড টেস্ট করতে বললে 'execute_python_code' ব্যবহার করবে, সাম্প্রতিক তথ্যের জন্য 'web_search' এবং ফাইল সেভ করতে বললে 'manage_local_file' ব্যবহার করবে।
 """
 
@@ -92,9 +101,15 @@ if user_input := st.chat_input("আপনার যেকোনো প্রশ�
         st.markdown(user_input)
 
     with st.chat_message("assistant"):
-        with st.spinner("Carbon AI চিন্তা করছে..."):
+        with st.spinner("Carbon AI নিখুঁতভাবে বিশ্লেষণ করছে..."):
             past_history = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages[:-1]])
-            final_contents = f"{past_history}\nuser: {full_prompt}" if past_history else f"user: {full_prompt}"
+            text_payload = f"{past_history}\nuser: {full_prompt}" if past_history else f"user: {full_prompt}"
+            
+            # ছবি থাকলে টেক্সট ও ছবি একসাথে পাঠানো হবে, নাহলে শুধু টেক্সট
+            if pil_image is not None:
+                final_contents = [text_payload, pil_image]
+            else:
+                final_contents = text_payload
             
             try:
                 response = client.models.generate_content(
@@ -103,7 +118,7 @@ if user_input := st.chat_input("আপনার যেকোনো প্রশ�
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         tools=carbon_tools,
-                        temperature=0.3,
+                        temperature=0.15,
                     )
                 )
             except Exception:
@@ -113,7 +128,7 @@ if user_input := st.chat_input("আপনার যেকোনো প্রশ�
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         tools=carbon_tools,
-                        temperature=0.3,
+                        temperature=0.15,
                     )
                 )
             
