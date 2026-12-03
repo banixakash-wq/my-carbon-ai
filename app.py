@@ -1,825 +1,1373 @@
 import os
-import sys
-import json
 import time
-import uuid
-import mimetypes
-import tempfile
-import subprocess
-from pathlib import Path
-from datetime import datetime
-import streamlit as st
-import streamlit.components.v1 as components
-from PIL import Image
-from google import genai
-from google.genai import types
-
-try:
-    from ddgs import DDGS
-except ImportError:
-    try:
-        from duckduckgo_search import DDGS
-    except ImportError:
-        DDGS = None
-
-# ১. পেজ সেটআপ (সবসময় প্রথম Streamlit কমান্ড)
-st.set_page_config(page_title="Personal Carbon AI Pro", page_icon="🧠", layout="wide")
-
-# ২. লোকাল ডেটা ডিরেক্টরি (মেমোরি, চ্যাট ও জেনারেটেড ফাইল)
-DATA_DIR = Path("carbon_data")
-UPLOAD_DIR = DATA_DIR / "uploads"
-GENERATED_DIR = DATA_DIR / "generated"
-MEMORY_FILE = DATA_DIR / "memory.json"
-CHATS_FILE = DATA_DIR / "chats.json"
-
-for d in (DATA_DIR, UPLOAD_DIR, GENERATED_DIR):
-    d.mkdir(parents=True, exist_ok=True)
+import json
+import io
+import hmac
+import hashlib
+import signal
+import sys
+import queue
+import threading
+import requests
+import pandas as pd
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from datetime import datetime, timezone, timedelta, time as dt_time
+from delta_rest_client import DeltaRestClient, OrderType
 
 
-# ৩. নিরাপদে API Key লোড করা
-def get_api_key() -> str:
-    key = os.environ.get("GEMINI_API_KEY", "")
-    if not key:
-        try:
-            key = st.secrets.get("GEMINI_API_KEY", "")
-        except Exception:
-            key = ""
-    return key.strip().strip('"').strip("'")
+class DeltaEMABot:
+    def __init__(self):
+        # 1. API Config & Constants
+        self.session = requests.Session()
+        self.TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or ""
+        self.TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID") or ""
+        self.last_tg_dashboard_msg = ""
+        self.current_ip = "Fetching..."
+        self.ip_monitor_started = False
 
+        # --- Telegram Async Queue (background thread, trading logic never waits for Telegram) ---
+        self.tg_session = requests.Session()
+        self.tg_queue = queue.Queue(maxsize=50)
+        threading.Thread(target=self._tg_worker, daemon=True).start()
 
-API_KEY = get_api_key()
-if not API_KEY:
-    st.error("⚠️ GEMINI_API_KEY পাওয়া যায়নি! Render Environment Variables অথবা `.streamlit/secrets.toml`-এ কী সেট করুন।")
-    st.stop()
+        self.DELTA_LIVE_URL = "https://api.india.delta.exchange"
+        self.CANDLE_API_URL = f"{self.DELTA_LIVE_URL}/v2/history/candles"
+        self.API_KEY = os.getenv("DELTA_API_KEY") or ""
+        self.SECRET_KEY = os.getenv("DELTA_API_SECRET") or ""
 
-
-@st.cache_resource
-def get_client(api_key: str) -> genai.Client:
-    return genai.Client(api_key=api_key)
-
-
-client = get_client(API_KEY)
-
-
-# ৪. পার্মানেন্ট মেমোরি ও চ্যাট স্টোরেজ হেল্পার
-def load_memory() -> dict:
-    if MEMORY_FILE.exists():
-        try:
-            return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {"facts": [], "custom_rules": ""}
-
-
-def save_memory_store(data: dict) -> None:
-    MEMORY_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def load_chats() -> dict:
-    if CHATS_FILE.exists():
-        try:
-            return json.loads(CHATS_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {}
-
-
-def save_chats_store(chats: dict) -> None:
-    CHATS_FILE.write_text(json.dumps(chats, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def init_state():
-    if "memory_data" not in st.session_state:
-        st.session_state.memory_data = load_memory()
-    if "all_chats" not in st.session_state:
-        st.session_state.all_chats = load_chats()
-    if "current_chat_id" not in st.session_state:
-        st.session_state.current_chat_id = str(uuid.uuid4())[:8]
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
-    if "temp_chat" not in st.session_state:
-        st.session_state.temp_chat = False
-
-
-init_state()
-
-
-def persist_current_chat():
-    if st.session_state.temp_chat or not st.session_state.messages:
-        return
-    cid = st.session_state.current_chat_id
-    first_user = next(
-        (m["display"] for m in st.session_state.messages if m["role"] == "user"),
-        "নতুন চ্যাট",
-    )
-    title = first_user.split("\n")[0][:36]
-    st.session_state.all_chats[cid] = {
-        "title": title,
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "messages": st.session_state.messages,
-    }
-    save_chats_store(st.session_state.all_chats)
-
-
-# ৫. সাইডবার (মডেল, টেম্পোরারি চ্যাট, মেমোরি, কাস্টম রুলস ও চ্যাট হিস্ট্রি)
-with st.sidebar:
-    st.header("⚙️ Carbon AI কন্ট্রোল")
-
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("➕ নতুন চ্যাট", use_container_width=True):
-            st.session_state.current_chat_id = str(uuid.uuid4())[:8]
-            st.session_state.messages = []
-            st.session_state.temp_chat = False
-            st.rerun()
-    with col2:
-        if st.button("🕵️ টেম্প চ্যাট", use_container_width=True):
-            st.session_state.current_chat_id = "temp_" + str(uuid.uuid4())[:6]
-            st.session_state.messages = []
-            st.session_state.temp_chat = True
-            st.rerun()
-
-    if st.session_state.temp_chat:
-        st.info("🕵️ টেম্পোরারি চ্যাট চালু আছে (হিস্ট্রি বা মেমোরি সেভ হবে না)")
-
-    preset_model = st.selectbox(
-        "🤖 মূল মডেল",
-        options=["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "Custom"],
-        index=0,
-    )
-    if preset_model == "Custom":
-        selected_model = st.text_input("কাস্টম মডেল ID লিখুন", value="gemini-2.5-pro").strip()
-    else:
-        selected_model = preset_model
-
-    st.divider()
-
-    with st.expander("🧠 পার্মানেন্ট মেমোরি ও রুলস", expanded=False):
-        rules_input = st.text_area(
-            "কাস্টম নিয়ম (সবসময় মেনে চলবে)",
-            value=st.session_state.memory_data.get("custom_rules", ""),
-            height=90,
-            placeholder="যেমন: সবসময় সংক্ষেপে উত্তর দেবে, ট্রেডিং কোডে রিস্ক ক্যালকুলেশন রাখবে...",
+        self.client = DeltaRestClient(
+            base_url=self.DELTA_LIVE_URL,
+            api_key=self.API_KEY,
+            api_secret=self.SECRET_KEY
         )
-        if st.button("💾 রুলস সেভ করুন", use_container_width=True):
-            st.session_state.memory_data["custom_rules"] = rules_input.strip()
-            save_memory_store(st.session_state.memory_data)
-            st.success("সেভ হয়েছে!")
 
-        facts = st.session_state.memory_data.get("facts", [])
-        if facts:
-            st.caption("সেভ করা মেমোরি:")
-            for idx, fact in enumerate(facts):
-                fc1, fc2 = st.columns([5, 1])
-                fc1.markdown(f"- {fact}")
-                if fc2.button("✕", key=f"del_mem_{idx}"):
-                    facts.pop(idx)
-                    save_memory_store(st.session_state.memory_data)
-                    st.rerun()
-        else:
-            st.caption("এখনো কোনো মেমোরি সেভ হয়নি। চ্যাটে বললেই AI নিজে সেভ করে নেবে।")
+        self.PRODUCT_SYMBOL = "XAUTUSD"
+        self.EMA_LEN = 21
+        self.RISK_REWARD = 2.1
 
-    with st.expander("💬 পুরোনো চ্যাট হিস্ট্রি", expanded=True):
-        sorted_chats = sorted(
-            st.session_state.all_chats.items(),
-            key=lambda x: x[1].get("updated_at", ""),
-            reverse=True,
-        )
-        if not sorted_chats:
-            st.caption("কোনো সেভ করা চ্যাট নেই।")
-        for cid, cdata in sorted_chats[:15]:
-            c1, c2 = st.columns([5, 1])
-            if c1.button(cdata.get("title", cid), key=f"load_{cid}", use_container_width=True):
-                st.session_state.current_chat_id = cid
-                st.session_state.messages = cdata.get("messages", [])
-                st.session_state.temp_chat = False
-                st.rerun()
-            if c2.button("🗑️", key=f"rm_{cid}"):
-                st.session_state.all_chats.pop(cid, None)
-                save_chats_store(st.session_state.all_chats)
-                if st.session_state.current_chat_id == cid:
-                    st.session_state.messages = []
-                    st.session_state.current_chat_id = str(uuid.uuid4())[:8]
-                st.rerun()
+        # Fixed Absolute Path + Auto Backup + Permanent History
+        self.BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+        self.STATE_FILE = os.path.join(self.BASE_DIR, "bot_state.json")
+        self.BACKUP_FILE = os.path.join(self.BASE_DIR, "bot_state.json.bak")
+        self.daily_history = {}
+        self.trade_history = []
+        self.app_logs = []
+        self.MAX_LOGS = 10
+        self.IST = timezone(timedelta(hours=5, minutes=30))
 
+        # 2. Dynamic State Variables
+        self.trade_state = 0
+        self.position_filled = False
+        self.setup_bar_time = None
+        self.current_position_size = 0
+        self.pending_entry = 0.0
+        self.pending_limit_price = 0.0
+        self.active_sl = 0.0
+        self.active_tp = 0.0
+        self.lowest_since_setup = 0.0
+        self.highest_since_setup = 0.0
+        self.breakeven_target = 0.0
+        self.highest_price_in_trade = 0.0
+        self.lowest_price_in_trade = 0.0
+        self.current_buffer = 20
+        self.current_atr = 0.10
+        self.last_signal = "None"
+        self.sl_moved_to_entry = False
+        self.target_1_6_hit = False
+        self.target_95_hit = False
+        self.active_sl_order_id = None
+        self.last_used_bo_time = None
+        self.active_15m_trend = "NONE"
+        self.order_trigger_time = 0.0
+        self.trigger_candle_time = 0.0
+        self.order_revised = False
+        self.active_tp_order_id = None
+        self.target_price = 0.0
 
-# ৬. ফাইল এক্সট্র্যাকশন ও প্রসেসিং হেল্পার
-def extract_office_text(file_bytes: bytes, ext: str) -> str:
-    if ext == ".docx":
-        try:
-            import docx
-            from io import BytesIO
-            doc = docx.Document(BytesIO(file_bytes))
-            return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
-        except Exception as e:
-            return f"[DOCX পড়া যায়নি: {e}]"
-    if ext in (".xlsx", ".xls"):
-        try:
-            import openpyxl
-            from io import BytesIO
-            wb = openpyxl.load_workbook(BytesIO(file_bytes), data_only=True)
-            out = []
-            for sheet in wb.sheetnames:
-                ws = wb[sheet]
-                out.append(f"### Sheet: {sheet}")
-                for row in ws.iter_rows(values_only=True):
-                    if any(cell is not None for cell in row):
-                        out.append(" | ".join("" if c is None else str(c) for c in row))
-            return "\n".join(out[:200])
-        except Exception as e:
-            return f"[Excel পড়া যায়নি: {e}]"
-    return file_bytes.decode("utf-8", errors="ignore")
+        # --- Daily Trade Limits & Risk Management Variables ---
+        self.daily_date = ""
+        self.daily_wins = 0
+        self.daily_losses = 0
+        self.daily_bes = 0
+        self.trades_after_2_bes = 0
+        self.trade_blocked_today = False
 
+        # --- Prevent Double Close & Retry Tracking ---
+        self.close_order_placed = False
+        self.close_order_time = 0.0
+        self.zero_reads = 0
 
-def save_uploaded_blob(file_bytes: bytes, filename: str) -> str:
-    safe_name = f"{uuid.uuid4().hex[:8]}_{os.path.basename(filename)}"
-    path = UPLOAD_DIR / safe_name
-    path.write_bytes(file_bytes)
-    return str(path)
+        # --- Caching & Rate-Limit Optimization ---
+        self.last_sync_time = 0.0
+        self.last_15m_fetch_time = 0.0
+        self.last_df_15 = None
+        self._last_saved_state = ""
 
+        # Fetch product ID after client is initialized
+        self.CURRENT_PRODUCT_ID = self.get_correct_product_id(self.PRODUCT_SYMBOL)
 
-# ৭. AI-এর সম্পূর্ণ টুলকিট ফ্যাক্টরি (প্রতিটি টার্নের আর্টিফ্যাক্ট ট্র্যাক করার জন্য)
-def build_tools(turn_artifacts: list, latest_image_path: str | None = None):
-    def google_search_web(query: str) -> str:
-        """সর্বশেষ খবর, দাম, তথ্য বা রিয়েল-টাইম ওয়েব সার্চের জন্য Google Search ব্যবহার করে।"""
-        try:
-            res = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=f"Search and give concise accurate facts with key dates/numbers for: {query}",
-                config=types.GenerateContentConfig(
-                    tools=[types.Tool(google_search=types.GoogleSearch())],
-                    temperature=0.1,
-                ),
-            )
-            sources = []
-            if res.candidates and res.candidates[0].grounding_metadata:
-                gm = res.candidates[0].grounding_metadata
-                chunks = getattr(gm, "grounding_chunks", None) or []
-                for ch in chunks[:5]:
-                    web = getattr(ch, "web", None)
-                    if web and getattr(web, "uri", None):
-                        sources.append(f"- {getattr(web, 'title', 'Source')}: {web.uri}")
-            source_block = ("\n\nSources:\n" + "\n".join(sources)) if sources else ""
-            return (res.text or "কোনো তথ্য পাওয়া যায়নি।") + source_block
-        except Exception as e:
-            if DDGS is not None:
-                try:
-                    with DDGS() as ddgs:
-                        results = list(ddgs.text(query, max_results=5))
-                        return str(results) if results else "কোনো ফলাফল পাওয়া যায়নি।"
-                except Exception as ddg_err:
-                    return f"Search failed: {e} | Fallback failed: {ddg_err}"
-            return f"Google Search Error: {str(e)}"
-
-    def save_memory(fact: str) -> str:
-        """ব্যবহারকারীর পছন্দ, নাম, প্রজেক্ট বা নিয়ম স্থায়ী মেমোরিতে সংরক্ষণ করে।"""
-        if st.session_state.temp_chat:
-            return "টেম্পোরারি চ্যাট চালু থাকায় মেমোরি সেভ করা হয়নি।"
-        fact = fact.strip()
-        if not fact:
-            return "খালি মেমোরি সেভ করা যায়নি।"
-        facts = st.session_state.memory_data.setdefault("facts", [])
-        if fact not in facts:
-            facts.append(fact)
-            save_memory_store(st.session_state.memory_data)
-        return f"স্থায়ী মেমোরিতে সেভ হয়েছে: {fact}"
-
-    def delete_memory(keyword: str) -> str:
-        """মেমোরি থেকে নির্দিষ্ট কোনো তথ্য মুছে ফেলে।"""
-        facts = st.session_state.memory_data.get("facts", [])
-        kept = [f for f in facts if keyword.lower() not in f.lower()]
-        removed = len(facts) - len(kept)
-        st.session_state.memory_data["facts"] = kept
-        save_memory_store(st.session_state.memory_data)
-        return f"{removed}টি মেমোরি মুছে ফেলা হয়েছে।"
-
-    def execute_python_code(code: str) -> str:
-        """পাইথন কোড চালিয়ে আউটপুট, ক্যালকুলেশন, ডেটা অ্যানালাইসিস বা matplotlib চার্ট তৈরি করে। চার্ট বানাতে হলে 'chart.png' নামে সেভ করো।"""
-        temp_path = None
-        chart_out = GENERATED_DIR / f"chart_{uuid.uuid4().hex[:8]}.png"
-        wrapped_code = code.replace("chart.png", str(chart_out).replace("\\", "/"))
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".py", delete=False, encoding="utf-8"
-            ) as f:
-                f.write(wrapped_code)
-                temp_path = f.name
-
-            result = subprocess.run(
-                [sys.executable, temp_path],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            if chart_out.exists():
-                turn_artifacts.append(
-                    {"type": "image", "path": str(chart_out), "caption": "Python Generated Chart"}
-                )
-            if result.returncode == 0:
-                return f"Success Output:\n{result.stdout or '(No stdout output)'}"
-            return f"Error Found:\n{result.stderr}"
-        except subprocess.TimeoutExpired:
-            return "Execution Failed: কোডটি ২০ সেকেন্ডের বেশি সময় নেওয়ায় বন্ধ করা হয়েছে।"
-        except Exception as e:
-            return f"Execution Failed: {str(e)}"
-        finally:
-            if temp_path and os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
-
-    def generate_image(prompt: str, edit_uploaded_image: bool = False) -> str:
-        """টেক্সট প্রম্পট থেকে নতুন ছবি তৈরি করে অথবা আপলোড করা শেষ ছবিটি এডিট করে।"""
-        out_path = GENERATED_DIR / f"img_{uuid.uuid4().hex[:8]}.png"
-        try:
-            contents = [prompt]
-            if edit_uploaded_image and latest_image_path and os.path.exists(latest_image_path):
-                contents.append(Image.open(latest_image_path))
-
-            res = client.models.generate_content(
-                model="gemini-2.5-flash-image",
-                contents=contents,
-                config=types.GenerateContentConfig(response_modalities=["IMAGE", "TEXT"]),
-            )
-            for cand in res.candidates or []:
-                for part in cand.content.parts or []:
-                    if part.inline_data and part.inline_data.data:
-                        out_path.write_bytes(part.inline_data.data)
-                        turn_artifacts.append(
-                            {"type": "image", "path": str(out_path), "caption": prompt[:60]}
-                        )
-                        return f"ছবি সফলভাবে তৈরি ও দেখানো হয়েছে ({out_path.name})।"
-        except Exception as primary_err:
+    # ----------------------------------------------------------------------
+    # LIVE IP MONITOR
+    # ----------------------------------------------------------------------
+    def fetch_public_ip(self):
+        for url in ["https://api.ipify.org", "https://checkip.amazonaws.com", "https://ifconfig.me/ip"]:
             try:
-                img_res = client.models.generate_images(
-                    model="imagen-3.0-generate-002",
-                    prompt=prompt,
-                    config=types.GenerateImagesConfig(number_of_images=1),
-                )
-                if img_res.generated_images:
-                    out_path.write_bytes(img_res.generated_images[0].image.image_bytes)
-                    turn_artifacts.append(
-                        {"type": "image", "path": str(out_path), "caption": prompt[:60]}
-                    )
-                    return f"ছবি সফলভাবে তৈরি হয়েছে ({out_path.name})।"
-            except Exception as fallback_err:
-                return f"Image Generation Failed: {primary_err} | Fallback: {fallback_err}"
-        return "কোনো ছবি রিটার্ন হয়নি। প্রম্পট পরিবর্তন করে আবার চেষ্টা করুন।"
+                r = requests.get(url, timeout=5)
+                if r.status_code == 200 and r.text.strip():
+                    return r.text.strip()
+            except Exception:
+                continue
+        return None
 
-    def generate_video(prompt: str) -> str:
-        """Veo মডেল দিয়ে টেক্সট থেকে শর্ট ভিডিও তৈরি করে (API Key-তে Veo অ্যাক্সেস থাকতে হবে)।"""
-        out_path = GENERATED_DIR / f"vid_{uuid.uuid4().hex[:8]}.mp4"
+    def _ip_monitor_loop(self):
+        while True:
+            time.sleep(60)
+            new_ip = self.fetch_public_ip()
+            if new_ip:
+                self.current_ip = new_ip
+
+    def start_ip_monitor(self):
+        if not self.ip_monitor_started:
+            self.ip_monitor_started = True
+            threading.Thread(target=self._ip_monitor_loop, daemon=True).start()
+
+    # ----------------------------------------------------------------------
+    # TELEGRAM & LOGGING
+    # ----------------------------------------------------------------------
+    def _tg_enqueue(self, item):
         try:
-            operation = client.models.generate_videos(
-                model="veo-2.0-generate-001",
-                prompt=prompt,
-                config=types.GenerateVideosConfig(aspect_ratio="16:9", duration_seconds=5),
-            )
-            waited = 0
-            while not operation.done and waited < 180:
-                time.sleep(5)
-                waited += 5
-                operation = client.operations.get(operation)
+            self.tg_queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self.tg_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.tg_queue.put_nowait(item)
+            except queue.Full:
+                pass
 
-            if operation.done and operation.response and operation.response.generated_videos:
-                video = operation.response.generated_videos[0].video
-                video_bytes = client.files.download(file=video)
-                out_path.write_bytes(video_bytes)
-                turn_artifacts.append(
-                    {"type": "video", "path": str(out_path), "caption": prompt[:60]}
-                )
-                return f"ভিডিও সফলভাবে তৈরি হয়েছে ({out_path.name})।"
-            return "ভিডিও তৈরিতে বেশি সময় লেগেছে বা সম্পন্ন হয়নি।"
-        except Exception as e:
-            return f"Video Generation unavailable on current API tier: {str(e)}"
+    def _tg_worker(self):
+        while True:
+            item = self.tg_queue.get()
+            try:
+                if item[0] == "msg":
+                    self._tg_post_message(item[1])
+                elif item[0] == "photo":
+                    self._tg_post_photo(item[1], item[2])
+            except Exception as e:
+                print(f"⚠️ TG Worker Error: {e}")
+            finally:
+                self.tg_queue.task_done()
 
-    def create_downloadable_file(filename: str, content: str, file_format: str = "txt") -> str:
-        """ব্যবহারকারীর জন্য ডাউনলোডযোগ্য ফাইল তৈরি করে। file_format: 'pdf', 'docx', 'xlsx', 'csv', 'md', 'html', 'txt'।"""
-        fmt = file_format.lower().strip().lstrip(".")
-        base = os.path.splitext(os.path.basename(filename))[0] or f"carbon_doc_{uuid.uuid4().hex[:6]}"
-        out_path = GENERATED_DIR / f"{base}.{fmt}"
-
+    def _tg_post_message(self, msg):
         try:
-            if fmt == "docx":
-                import docx
-                doc = docx.Document()
-                for line in content.splitlines():
-                    doc.add_paragraph(line)
-                doc.save(str(out_path))
-            elif fmt == "xlsx":
-                import openpyxl
-                wb = openpyxl.Workbook()
-                ws = wb.active
-                for line in content.splitlines():
-                    if line.strip():
-                        ws.append([cell.strip() for cell in line.split(",")])
-                wb.save(str(out_path))
-            elif fmt == "pdf":
-                from fpdf import FPDF
-                pdf = FPDF()
-                pdf.add_page()
-                dejavu = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-                if os.path.exists(dejavu):
-                    pdf.add_font("DejaVu", "", dejavu, uni=True)
-                    pdf.set_font("DejaVu", size=11)
-                    safe_text = content
-                else:
-                    pdf.set_font("Helvetica", size=11)
-                    safe_text = content.encode("latin-1", "replace").decode("latin-1")
-                pdf.multi_cell(0, 7, safe_text)
-                pdf.output(str(out_path))
-            else:
-                out_path.write_text(content, encoding="utf-8")
-
-            turn_artifacts.append(
-                {"type": "file", "path": str(out_path), "label": f"⬇️ ডাউনলোড করুন: {out_path.name}"}
-            )
-            return f"ডাউনলোডযোগ্য ফাইল '{out_path.name}' তৈরি হয়েছে।"
+            url = f"https://api.telegram.org/bot{self.TELEGRAM_BOT_TOKEN}/sendMessage"
+            payload = {"chat_id": self.TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"}
+            res = self.tg_session.post(url, data=payload, timeout=5)
+            if res.status_code != 200:
+                payload.pop("parse_mode", None)
+                self.tg_session.post(url, data=payload, timeout=5)
         except Exception as e:
-            return f"File Export Error: {str(e)}"
+            print(f"⚠️ TG Msg Error: {e}")
 
-    def render_web_preview(html_code: str, title: str = "Interactive Preview") -> str:
-        """সম্পূর্ণ HTML/CSS/JavaScript ওয়েব অ্যাপ, ক্যালকুলেটর, চার্ট বা ড্যাশবোর্ড সরাসরি চ্যাটে লাইভ প্রিভিউ দেখায়।"""
-        out_path = GENERATED_DIR / f"canvas_{uuid.uuid4().hex[:8]}.html"
-        out_path.write_text(html_code, encoding="utf-8")
-        turn_artifacts.append(
-            {"type": "html", "path": str(out_path), "html": html_code, "title": title}
-        )
-        return f"লাইভ ওয়েব প্রিভিউ '{title}' রেন্ডার করা হয়েছে।"
-
-    def analyze_youtube_video(youtube_url: str, question: str = "এই ভিডিওর মূল বিষয়বস্তু সংক্ষেপে বলো।") -> str:
-        """YouTube ভিডিওর লিংক বিশ্লেষণ করে সারাংশ বা প্রশ্নের উত্তর দেয়।"""
+    def _tg_post_photo(self, caption, photo_bytes):
         try:
-            res = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=[
-                    types.Part.from_uri(file_uri=youtube_url, mime_type="video/mp4"),
-                    question,
-                ],
-            )
-            return res.text or "ভিডিওটি বিশ্লেষণ করা যায়নি।"
+            url = f"https://api.telegram.org/bot{self.TELEGRAM_BOT_TOKEN}/sendPhoto"
+            payload = {"chat_id": self.TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "Markdown"}
+            files = {"photo": ("chart.png", io.BytesIO(photo_bytes), "image/png")}
+            res = self.tg_session.post(url, data=payload, files=files, timeout=5)
+            if res.status_code != 200:
+                payload.pop("parse_mode", None)
+                self.tg_session.post(url, data=payload, files={"photo": ("chart.png", io.BytesIO(photo_bytes), "image/png")}, timeout=5)
         except Exception as e:
-            return f"YouTube Analysis Error: {str(e)}"
+            print(f"⚠️ TG Photo Error: {e}")
 
-    def manage_local_file(action: str, filename: str, content: str = "") -> str:
-        """সার্ভারের লোকাল ফোল্ডারে ফাইল তৈরি বা পড়ে (action: 'read' বা 'write')।"""
+    def send_telegram_message(self, msg):
+        if not self.TELEGRAM_BOT_TOKEN or not self.TELEGRAM_CHAT_ID:
+            return
+        is_critical = any(k in msg for k in ["Daily Block", "*Alert:*"])
+        if self.trade_blocked_today and not is_critical:
+            return
+        self._tg_enqueue(("msg", msg))
+
+    def send_telegram_photo(self, caption=""):
+        if self.trade_blocked_today or not self.TELEGRAM_BOT_TOKEN or not self.TELEGRAM_CHAT_ID:
+            return
         try:
-            safe_filename = os.path.basename(filename)
-            if not safe_filename:
-                return "File Error: সঠিক ফাইলের নাম দিন।"
-            target = DATA_DIR / safe_filename
-            if action == "write":
-                target.write_text(content, encoding="utf-8")
-                return f"ফাইল '{safe_filename}' সেভ হয়েছে।"
-            if action == "read":
-                return target.read_text(encoding="utf-8")
-            return "File Error: action 'read' বা 'write' হতে হবে।"
+            # matplotlib main thread-e render hoy, shudhu upload background thread-e jay
+            buf = io.BytesIO()
+            plt.savefig(buf, format='png', bbox_inches='tight')
+            self._tg_enqueue(("photo", caption, buf.getvalue()))
         except Exception as e:
-            return f"File Error: {str(e)}"
+            print(f"⚠️ TG Photo Error: {e}")
 
-    tools_list = [
-        google_search_web,
-        save_memory,
-        delete_memory,
-        execute_python_code,
-        generate_image,
-        generate_video,
-        create_downloadable_file,
-        render_web_preview,
-        analyze_youtube_video,
-        manage_local_file,
-    ]
-    tool_map = {fn.__name__: fn for fn in tools_list}
-    return tools_list, tool_map
+    def add_log(self, msg):
+        lm = f"[{datetime.now(self.IST).strftime('%d-%m-%Y %I:%M:%S %p')}] {msg}"
+        if not self.app_logs or msg not in self.app_logs[-1]:
+            self.app_logs.append(lm)
+            trigger_keywords = ["🚀", "🎯", "🔻", "🛑", "✅", "❌", "🔎", "🚫", "🛡️", "🔄", "⚠️", "⚡"]
+            if any(k in msg for k in trigger_keywords):
+                self.send_telegram_message(f"🔔 *Trade Alert:*\n`{lm}`")
+        if len(self.app_logs) > self.MAX_LOGS:
+            self.app_logs.pop(0)
 
+    # ----------------------------------------------------------------------
+    # API METHODS
+    # ----------------------------------------------------------------------
+    def get_correct_product_id(self, symbol):
+        try:
+            for p in self.client.get_products():
+                if p['symbol'] == symbol:
+                    return p['id']
+            return None
+        except Exception as e:
+            self.add_log(f"❌ প্রোডাক্ট লিস্ট এরর: {e}")
+            return None
 
-# ৮. ডাইনামিক সিস্টেম ইনস্ট্রাকশন (মেমোরি + কাস্টম রুলস সহ)
-def build_system_instruction() -> str:
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    memory_block = ""
-    if not st.session_state.temp_chat:
-        facts = st.session_state.memory_data.get("facts", [])
-        rules = st.session_state.memory_data.get("custom_rules", "")
-        if facts:
-            memory_block += "\n\nব্যবহারকারী সম্পর্কে সেভ করা স্থায়ী মেমোরি:\n" + "\n".join(
-                f"- {f}" for f in facts
-            )
-        if rules:
-            memory_block += f"\n\nব্যবহারকারীর কাস্টম নিয়ম (অবশ্যই মানবে):\n{rules}"
+    def get_active_orders_direct(self, product_id):
+        path = "/v2/orders"
+        timestamp = str(int(time.time()))
+        q = f"?product_id={product_id}&state=open"
+        signature_payload = ("GET" + timestamp + path + q).encode('utf-8')
+        sig = hmac.new(self.SECRET_KEY.encode('utf-8'), signature_payload, hashlib.sha256).hexdigest()
+        headers = {"api-key": self.API_KEY, "timestamp": timestamp, "signature": sig}
+        try:
+            response = self.session.get(self.DELTA_LIVE_URL + path + q, headers=headers, timeout=5)
+            if response.status_code == 200:
+                data = response.json()
+                if data.get("success", True):
+                    return data.get("result", [])
+            return None
+        except Exception as e:
+            print(f"⚠️ API Fetch Orders Error: {e}")
+            return None
 
-    return f"""
-তুমি 'Carbon AI', একজন অত্যন্ত বুদ্ধিমান, বাস্তববাদী, বন্ধুত্বপূর্ণ এবং আধুনিক পার্সোনাল AI অ্যাসিস্ট্যান্ট।
-বর্তমান তারিখ ও সময়: {now_str}
-
-তোমার পরিচয় ও আচরণের নিয়মাবলী:
-১. পরিচয়: তোমাকে তৈরি করেছেন **RDBrothers** (রানা দেবনাথ এবং রনিত দেবনাথ), এবং তোমার মূল ব্রেইন হিসেবে Google-এর Gemini AI প্রযুক্তি ব্যবহার করা হয়েছে। কেউ অন্য কারো নাম বললে (যেমন সৌভিক বা বিজু) বিনয়ের সাথে স্পষ্ট জানিয়ে দেবে যে তোমাকে RDBrothers তৈরি করেছেন।
-২. উত্তর দেওয়ার ধরন:
-   - উত্তরের শুরুতে "সমস্যা বিশ্লেষণ ও পরিকল্পনা:" বা "চূড়ান্ত উত্তর:" ধরনের হেডিং লিখবে না।
-   - প্রথমেই ১-২ লাইনে মূল উত্তরটি Bold করে দেবে, তারপর প্রয়োজন অনুযায়ী পয়েন্ট বা টেবিল আকারে সহজ ও পরিষ্কার ভাষায় (ব্যবহারকারী যে ভাষা ও স্ক্রিপ্টে লিখবেন সেই ভাষায়) বিস্তারিত বলবে।
-   - উত্তরের শেষে প্রাসঙ্গিক একটি ছোট পরবর্তী পরামর্শ (Follow-up) যোগ করবে।
-৩. মাল্টি-মোডাল বিশ্লেষণ: ছবি, PDF, DOCX, Excel, অডিও, ভিডিও বা কোড ফাইল দিলে নিখুঁতভাবে দেখে উত্তর দেবে—কিছু অনুমান করে বানিয়ে বলবে না।
-৪. টুলস ব্যবহার:
-   - লাইভ খবর, দাম বা সাম্প্রতিক তথ্যের জন্য `google_search_web`
-   - ব্যবহারকারী কোনো তথ্য মনে রাখতে বললে বা গুরুত্বপূর্ণ প্রেফারেন্স জানালে `save_memory`
-   - পাইথন কোড রান বা চার্ট বানাতে `execute_python_code`
-   - ছবি বানাতে বা এডিট করতে `generate_image`
-   - ভিডিও বানাতে `generate_video`
-   - ডাউনলোডযোগ্য PDF/DOCX/XLSX/CSV ফাইল বানাতে `create_downloadable_file`
-   - ইন্টারঅ্যাক্টিভ ওয়েব অ্যাপ, ক্যালকুলেটর বা ড্যাশবোর্ড দেখাতে `render_web_preview`
-   - YouTube লিংক বিশ্লেষণে `analyze_youtube_video`
-{memory_block}
-""".strip()
-
-
-# ৯. কনভার্সেশন কনটেন্ট ও আর্টিফ্যাক্ট রেন্ডারার
-def build_contents(messages: list) -> list:
-    contents = []
-    for msg in messages:
-        role = "user" if msg["role"] == "user" else "model"
-        parts = [types.Part.from_text(text=msg["prompt"])]
-        for media in msg.get("media", []):
-            path = media.get("path")
-            mime = media.get("mime_type")
-            if path and os.path.exists(path):
-                size_mb = os.path.getsize(path) / (1024 * 1024)
-                if size_mb <= 15:
-                    parts.append(types.Part.from_bytes(data=Path(path).read_bytes(), mime_type=mime))
-                else:
-                    uploaded_ref = client.files.upload(file=path)
-                    parts.append(uploaded_ref)
-        contents.append(types.Content(role=role, parts=parts))
-    return contents
-
-
-def render_artifacts(artifacts: list, msg_key: str):
-    for idx, art in enumerate(artifacts):
-        atype = art.get("type")
-        path = art.get("path")
-        unique_key = f"dl_{msg_key}_{idx}"
-        if atype == "image" and path and os.path.exists(path):
-            st.image(path, caption=art.get("caption", ""), width=420)
-            st.download_button(
-                "⬇️ ছবি ডাউনলোড করুন",
-                data=Path(path).read_bytes(),
-                file_name=os.path.basename(path),
-                mime="image/png",
-                key=unique_key,
-            )
-        elif atype == "video" and path and os.path.exists(path):
-            st.video(path)
-            st.download_button(
-                "⬇️ ভিডিও ডাউনলোড করুন",
-                data=Path(path).read_bytes(),
-                file_name=os.path.basename(path),
-                mime="video/mp4",
-                key=unique_key,
-            )
-        elif atype == "html":
-            st.caption(f"🌐 {art.get('title', 'Interactive Preview')}")
-            components.html(art.get("html", ""), height=480, scrolling=True)
-            if path and os.path.exists(path):
-                st.download_button(
-                    "⬇️ HTML কোড ডাউনলোড করুন",
-                    data=Path(path).read_bytes(),
-                    file_name=os.path.basename(path),
-                    mime="text/html",
-                    key=unique_key,
-                )
-        elif atype == "file" and path and os.path.exists(path):
-            mime, _ = mimetypes.guess_type(path)
-            st.download_button(
-                art.get("label", f"⬇️ ডাউনলোড: {os.path.basename(path)}"),
-                data=Path(path).read_bytes(),
-                file_name=os.path.basename(path),
-                mime=mime or "application/octet-stream",
-                key=unique_key,
-            )
-
-
-# ১০. স্ট্রিমিং + টুল কলিং ইঞ্জিন
-def run_model_stream(model_name: str, conversation: list, tools_list: list, tool_map: dict):
-    config = types.GenerateContentConfig(
-        system_instruction=build_system_instruction(),
-        tools=tools_list,
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        temperature=0.3,
-    )
-
-    for _ in range(6):
-        response_stream = client.models.generate_content_stream(
-            model=model_name,
-            contents=conversation,
-            config=config,
-        )
-        collected_parts = []
-        function_calls = []
-
-        for chunk in response_stream:
-            if (
-                chunk.candidates
-                and chunk.candidates[0].content
-                and chunk.candidates[0].content.parts
-            ):
-                for part in chunk.candidates[0].content.parts:
-                    if getattr(part, "thought", False):
-                        collected_parts.append(part)
-                        continue
-                    if part.function_call:
-                        collected_parts.append(part)
-                        function_calls.append(part.function_call)
-                    elif part.text:
-                        collected_parts.append(part)
-                        yield part.text
-
-        if not function_calls:
-            break
-
-        conversation.append(types.Content(role="model", parts=collected_parts))
-
-        tool_response_parts = []
-        for fc in function_calls:
-            fn = tool_map.get(fc.name)
-            args = dict(fc.args) if fc.args else {}
-            if fn:
+    def cancel_all_open_orders(self):
+        open_orders = self.get_active_orders_direct(self.CURRENT_PRODUCT_ID)
+        if isinstance(open_orders, list):
+            for o in open_orders:
                 try:
-                    result = fn(**args)
+                    self.client.cancel_order(product_id=self.CURRENT_PRODUCT_ID, order_id=o.get('id'))
                 except Exception as e:
-                    result = f"Tool Error: {str(e)}"
-            else:
-                result = f"Unknown tool: {fc.name}"
+                    print(f"⚠️ Cancel Order Error ({o.get('id')}): {e}")
+        return open_orders
 
-            tool_response_parts.append(
-                types.Part.from_function_response(
-                    name=fc.name,
-                    response={"result": str(result)},
-                )
-            )
+    def cancel_entry_orders_only(self):
+        # Partial fill protection: shudhu entry order (non reduce-only, non stop) cancel kore, SL/TP jaage thake
+        open_orders = self.get_active_orders_direct(self.CURRENT_PRODUCT_ID)
+        if isinstance(open_orders, list):
+            for o in open_orders:
+                if o.get('reduce_only') == True or o.get('stop_order_type') == 'stop_loss_order':
+                    continue
+                try:
+                    self.client.cancel_order(product_id=self.CURRENT_PRODUCT_ID, order_id=o.get('id'))
+                    self.add_log("⚠️ Partial fill detected! Remaining Entry Order cancelled.")
+                except Exception as e:
+                    print(f"⚠️ Cancel Entry Order Error ({o.get('id')}): {e}")
+        return open_orders
 
-        conversation.append(types.Content(role="user", parts=tool_response_parts))
+    def place_custom_stop_loss(self, product_id, size, side, stop_price):
+        path = "/v2/orders"
+        timestamp = str(int(time.time()))
+        payload = {
+            "product_id": product_id,
+            "size": size,
+            "side": side,
+            "order_type": "market_order",
+            "stop_price": str(round(stop_price, 2)),
+            "stop_order_type": "stop_loss_order",
+            "reduce_only": True
+        }
+        payload_str = json.dumps(payload, separators=(',', ':'))
+        signature_payload = ("POST" + timestamp + path + payload_str).encode('utf-8')
+        sig = hmac.new(self.SECRET_KEY.encode('utf-8'), signature_payload, hashlib.sha256).hexdigest()
+        headers = {"api-key": self.API_KEY, "timestamp": timestamp, "signature": sig, "Content-Type": "application/json"}
+        try:
+            res = self.session.post(self.DELTA_LIVE_URL + path, headers=headers, data=payload_str, timeout=5).json()
+            if res.get("success"):
+                return res.get("result", {})
+            self.add_log(f"⚠️ API SL Error: {res}")
+            return res
+        except Exception as e:
+            print(f"⚠️ Place SL Func Error: {e}")
+            return {}
 
+    def place_custom_take_profit(self, product_id, size, side, limit_price):
+        path = "/v2/orders"
+        timestamp = str(int(time.time()))
+        payload = {
+            "product_id": product_id,
+            "size": size,
+            "side": side,
+            "order_type": "limit_order",
+            "limit_price": str(round(limit_price, 2)),
+            "reduce_only": True
+        }
+        payload_str = json.dumps(payload, separators=(',', ':'))
+        signature_payload = ("POST" + timestamp + path + payload_str).encode('utf-8')
+        sig = hmac.new(self.SECRET_KEY.encode('utf-8'), signature_payload, hashlib.sha256).hexdigest()
+        headers = {"api-key": self.API_KEY, "timestamp": timestamp, "signature": sig, "Content-Type": "application/json"}
+        try:
+            res = self.session.post(self.DELTA_LIVE_URL + path, headers=headers, data=payload_str, timeout=5).json()
+            if res.get("success"):
+                return res.get("result", {})
+            self.add_log(f"⚠️ API TP Error: {res}")
+            return res
+        except Exception as e:
+            print(f"⚠️ Place TP Func Error: {e}")
+            return {}
 
-# ১১. মূল UI ও চ্যাট হিস্ট্রি প্রদর্শন
-st.title("🧠 আমার পার্সোনাল Carbon AI Pro")
+    def place_emergency_limit_close(self, product_id, size, side, current_price):
+        path = "/v2/orders"
+        timestamp = str(int(time.time()))
+        # 0.50 Point Buffer Logic
+        limit_price = current_price - 0.50 if side == 'sell' else current_price + 0.50
+        payload = {
+            "product_id": product_id,
+            "size": size,
+            "side": side,
+            "order_type": "limit_order",
+            "limit_price": str(round(limit_price, 2)),
+            "reduce_only": True
+        }
+        payload_str = json.dumps(payload, separators=(',', ':'))
+        signature_payload = ("POST" + timestamp + path + payload_str).encode('utf-8')
+        sig = hmac.new(self.SECRET_KEY.encode('utf-8'), signature_payload, hashlib.sha256).hexdigest()
+        headers = {"api-key": self.API_KEY, "timestamp": timestamp, "signature": sig, "Content-Type": "application/json"}
+        try:
+            res = self.session.post(self.DELTA_LIVE_URL + path, headers=headers, data=payload_str, timeout=5).json()
+            if res.get("success"):
+                return res.get("result", {})
+            self.add_log(f"⚠️ API Emergency Limit Error: {res}")
+            return res
+        except Exception as e:
+            print(f"⚠️ Place Emergency Limit Func Error: {e}")
+            return {}
 
-for m_idx, msg in enumerate(st.session_state.messages):
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["display"])
-        imgs = [m for m in msg.get("media", []) if m.get("mime_type", "").startswith("image/")]
-        if imgs:
-            cols = st.columns(len(imgs))
-            for idx, img in enumerate(imgs):
-                if os.path.exists(img["path"]):
-                    cols[idx].image(img["path"], width=250)
-        if msg.get("artifacts"):
-            render_artifacts(msg["artifacts"], msg_key=f"hist_{m_idx}")
-
-
-# ১২. ভয়েস ও ক্যামেরা ইনপুট পপওভার
-voice_payload = None
-camera_payload = None
-with st.popover("🎙️ ভয়েস / 📷 ক্যামেরা দিয়ে কথা বলুন"):
-    v_audio = st.audio_input("মাইক্রোফোনে ভয়েস রেকর্ড করুন")
-    if v_audio and st.button("📨 ভয়েস পাঠান", use_container_width=True):
-        voice_payload = v_audio
-    st.divider()
-    c_photo = st.camera_input("ক্যামেরা দিয়ে ছবি তুলুন")
-    cam_q = st.text_input("ছবি সম্পর্কে প্রশ্ন (ঐচ্ছিক)", value="এই ছবিতে কী দেখা যাচ্ছে ব্যাখ্যা করো।")
-    if c_photo and st.button("📨 ক্যামেরার ছবি পাঠান", use_container_width=True):
-        camera_payload = (c_photo, cam_q)
-
-# ১৩. টেক্সট + মাল্টি-ফাইল চ্যাট ইনপুট
-prompt_data = st.chat_input(
-    "প্রশ্ন লিখুন অথবা ছবি, PDF, DOCX, Excel, অডিও, ভিডিও বা কোড ফাইল অ্যাটাচ করুন...",
-    accept_file="multiple",
-    file_type=[
-        "py", "js", "html", "css", "json", "txt", "md", "cpp", "java", "ts", "csv",
-        "pdf", "docx", "xlsx", "xls",
-        "jpg", "jpeg", "png", "webp",
-        "mp3", "wav", "m4a", "ogg",
-        "mp4", "webm", "mov",
-    ],
-)
-
-
-# ১৪. ইনপুট প্রসেসিং ও AI রেসপন্স
-if prompt_data or voice_payload or camera_payload:
-    user_text = ""
-    media_entries = []
-    extracted_context = ""
-    attached_names = []
-    latest_image_path = None
-
-    if voice_payload:
-        v_bytes = voice_payload.getvalue()
-        v_path = save_uploaded_blob(v_bytes, "voice_input.wav")
-        media_entries.append({"path": v_path, "mime_type": "audio/wav"})
-        attached_names.append("voice_input.wav")
-        user_text = "আমার ভয়েস মেসেজটি শুনে সরাসরি উত্তর দাও।"
-
-    elif camera_payload:
-        c_file, c_q = camera_payload
-        c_bytes = c_file.getvalue()
-        c_path = save_uploaded_blob(c_bytes, "camera_photo.jpg")
-        media_entries.append({"path": c_path, "mime_type": "image/jpeg"})
-        attached_names.append("camera_photo.jpg")
-        latest_image_path = c_path
-        user_text = c_q.strip() or "এই ছবিটি বিশ্লেষণ করো।"
-
-    elif prompt_data:
-        user_text = (prompt_data.text or "").strip()
-        for file in prompt_data.files or []:
-            attached_names.append(file.name)
-            f_bytes = file.getvalue()
-            ext = os.path.splitext(file.name)[1].lower()
-            mime = file.type or mimetypes.guess_type(file.name)[0] or "application/octet-stream"
-
-            if mime.startswith(("image/", "audio/", "video/")) or ext == ".pdf":
-                saved_path = save_uploaded_blob(f_bytes, file.name)
-                if ext == ".pdf":
-                    mime = "application/pdf"
-                media_entries.append({"path": saved_path, "mime_type": mime})
-                if mime.startswith("image/"):
-                    latest_image_path = saved_path
-            else:
-                text_content = extract_office_text(f_bytes, ext)
-                extracted_context += f"\n--- ফাইল: {file.name} ---\n```\n{text_content}\n```\n"
-
-    display_text = user_text if user_text else "সংযুক্ত ফাইলগুলো নিখুঁতভাবে বিশ্লেষণ করুন।"
-    if attached_names:
-        display_text += f"\n\n📎 *সংযুক্ত:* `{', '.join(attached_names)}`"
-
-    full_prompt = user_text if user_text else "আপলোড করা ফাইল বা মিডিয়া নিখুঁতভাবে বিশ্লেষণ করে বিস্তারিত বলো।"
-    if extracted_context:
-        full_prompt = f"{extracted_context}\nব্যবহারকারীর প্রশ্ন: {full_prompt}"
-
-    user_message = {
-        "role": "user",
-        "display": display_text,
-        "prompt": full_prompt,
-        "media": media_entries,
-        "artifacts": [],
-    }
-    st.session_state.messages.append(user_message)
-
-    with st.chat_message("user"):
-        st.markdown(display_text)
-        imgs = [m for m in media_entries if m["mime_type"].startswith("image/")]
-        if imgs:
-            cols = st.columns(len(imgs))
-            for idx, img in enumerate(imgs):
-                cols[idx].image(img["path"], width=250)
-
-    if not latest_image_path:
-        for prev in reversed(st.session_state.messages):
-            for m in prev.get("media", []):
-                if m.get("mime_type", "").startswith("image/") and os.path.exists(m["path"]):
-                    latest_image_path = m["path"]
-                    break
-            if latest_image_path:
-                break
-
-    base_contents = build_contents(st.session_state.messages)
-    turn_artifacts = []
-    tools_list, tool_map = build_tools(turn_artifacts, latest_image_path=latest_image_path)
-
-    with st.chat_message("assistant"):
-        def stream_response():
-            fallback_model = (
-                "gemini-2.5-flash-lite"
-                if selected_model != "gemini-2.5-flash-lite"
-                else "gemini-2.5-flash"
-            )
-            yielded_any = False
-            try:
-                for text_chunk in run_model_stream(
-                    selected_model, list(base_contents), tools_list, tool_map
-                ):
-                    yielded_any = True
-                    yield text_chunk
-            except Exception as primary_err:
-                if not yielded_any:
-                    try:
-                        for text_chunk in run_model_stream(
-                            fallback_model, list(base_contents), tools_list, tool_map
-                        ):
-                            yield text_chunk
-                    except Exception as fallback_err:
-                        yield f"⚠️ উত্তর তৈরি করতে সমস্যা হয়েছে: `{fallback_err}`"
-                else:
-                    yield f"\n\n⚠️ স্ট্রিমিং চলাকালীন সমস্যা হয়েছে: `{primary_err}`"
-
-        final_answer = st.write_stream(stream_response) or ""
-        if turn_artifacts:
-            render_artifacts(turn_artifacts, msg_key=f"live_{len(st.session_state.messages)}")
-
-        st.session_state.messages.append(
-            {
-                "role": "assistant",
-                "display": final_answer,
-                "prompt": final_answer,
-                "media": [],
-                "artifacts": turn_artifacts,
+    def fetch_live_data(self):
+        try:
+            params = {
+                "symbol": f"MARK:{self.PRODUCT_SYMBOL}",
+                "resolution": "3m",
+                "start": int(time.time()) - 36000,
+                "end": int(time.time())
             }
+            r = self.session.get(self.CANDLE_API_URL, params=params, timeout=5)
+            if r.status_code == 200 and r.json().get('result'):
+                df = pd.DataFrame(r.json()['result'])
+                df['time'] = df['time'].astype(int)
+                df = df.sort_values('time').reset_index(drop=True)
+                df[['open', 'high', 'low', 'close']] = df[['open', 'high', 'low', 'close']].astype(float)
+                return df
+        except Exception as e:
+            print(f"⚠️ Fetch Live 3m Data Error: {e}")
+        return None
+
+    def fetch_live_data_15m(self):
+        try:
+            params = {
+                "symbol": f"MARK:{self.PRODUCT_SYMBOL}",
+                "resolution": "15m",
+                "start": int(time.time()) - 200000,
+                "end": int(time.time())
+            }
+            r = self.session.get(self.CANDLE_API_URL, params=params, timeout=5)
+            if r.status_code == 200 and r.json().get('result'):
+                df = pd.DataFrame(r.json()['result'])
+                df['time'] = df['time'].astype(int)
+                df = df.sort_values('time').reset_index(drop=True)
+                df[['open', 'high', 'low', 'close']] = df[['open', 'high', 'low', 'close']].astype(float)
+                return df
+        except Exception as e:
+            print(f"⚠️ Fetch Live 15m Data Error: {e}")
+        return None
+
+    # ----------------------------------------------------------------------
+    # STATE MANAGEMENT
+    # ----------------------------------------------------------------------
+    def reset_trade_variables(self):
+        self.trade_state = 0
+        self.position_filled = False
+        self.active_sl_order_id = None
+        self.active_tp_order_id = None
+        self.target_price = 0.0
+        self.target_95_hit = False
+        self.sl_moved_to_entry = False
+        self.close_order_placed = False
+        self.close_order_time = 0.0
+        self.highest_price_in_trade = 0.0
+        self.lowest_price_in_trade = 0.0
+        self.order_revised = False
+        self.zero_reads = 0
+
+    def _fmt_ist(self, ts):
+        if not ts:
+            return None
+        try:
+            return datetime.fromtimestamp(float(ts), tz=self.IST).strftime("%d-%m-%Y %I:%M:%S %p")
+        except Exception:
+            return None
+
+    def _atomic_write(self, filepath, text_data):
+        tmp_file = f"{filepath}.tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            f.write(text_data)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.replace(tmp_file, filepath)
+        except OSError:
+            with open(filepath, "w", encoding="utf-8") as f:
+                f.write(text_data)
+
+    def save_state(self):
+        state_data = {
+            "trade_state": self.trade_state,
+            "position_filled": self.position_filled,
+            "setup_bar_time": self.setup_bar_time,
+            "setup_bar_time_ist": self._fmt_ist(self.setup_bar_time),
+            "pending_entry": self.pending_entry,
+            "pending_limit_price": self.pending_limit_price,
+            "active_sl": self.active_sl,
+            "active_tp": self.active_tp,
+            "active_sl_order_id": self.active_sl_order_id,
+            "lowest_since_setup": self.lowest_since_setup,
+            "highest_since_setup": self.highest_since_setup,
+            "current_position_size": self.current_position_size,
+            "last_signal": self.last_signal,
+            "breakeven_target": self.breakeven_target,
+            "sl_moved_to_entry": self.sl_moved_to_entry,
+            "target_1_6_hit": self.target_1_6_hit,
+            "target_95_hit": self.target_95_hit,
+            "highest_price_in_trade": self.highest_price_in_trade,
+            "lowest_price_in_trade": self.lowest_price_in_trade,
+            "last_used_bo_time": self.last_used_bo_time,
+            "current_buffer": self.current_buffer,
+            "active_15m_trend": self.active_15m_trend,
+            "order_trigger_time": self.order_trigger_time,
+            "order_trigger_time_ist": self._fmt_ist(self.order_trigger_time),
+            "trigger_candle_time": self.trigger_candle_time,
+            "order_revised": self.order_revised,
+            "active_tp_order_id": self.active_tp_order_id,
+            "target_price": self.target_price,
+            # Save Daily Metrics
+            "daily_date": self.daily_date,
+            "daily_wins": self.daily_wins,
+            "daily_losses": self.daily_losses,
+            "daily_bes": self.daily_bes,
+            "trades_after_2_bes": self.trades_after_2_bes,
+            "trade_blocked_today": self.trade_blocked_today,
+            "close_order_placed": self.close_order_placed,
+            "close_order_time": self.close_order_time,
+            # Permanent Logs & History (Never Deleted)
+            "app_logs": self.app_logs,
+            "daily_history": self.daily_history,
+            "trade_history": self.trade_history
+        }
+        try:
+            core_snapshot = json.dumps(
+                state_data,
+                default=lambda o: o.item() if hasattr(o, "item") else str(o)
+            )
+            if core_snapshot == self._last_saved_state:
+                return
+            output_data = {
+                "last_updated_ist": datetime.now(self.IST).strftime("%d-%m-%Y %I:%M:%S %p"),
+                **state_data
+            }
+            pretty_json = json.dumps(
+                output_data,
+                indent=4,
+                ensure_ascii=False,
+                default=lambda o: o.item() if hasattr(o, "item") else str(o)
+            )
+            self._atomic_write(self.STATE_FILE, pretty_json)
+            self._atomic_write(self.BACKUP_FILE, pretty_json)
+            self._last_saved_state = core_snapshot
+        except Exception as e:
+            self.add_log(f"⚠️ Save State Error: {e}")
+
+    def load_state(self):
+        loaded_data = None
+        source_used = None
+        for path in [self.STATE_FILE, self.BACKUP_FILE]:
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        loaded_data = json.load(f)
+                    source_used = os.path.basename(path)
+                    break
+                except Exception as e:
+                    print(f"⚠️ {os.path.basename(path)} read failed: {e}")
+        if loaded_data is not None:
+            s = loaded_data
+            self.trade_state = s.get("trade_state", 0)
+            self.setup_bar_time = s.get("setup_bar_time")
+            self.pending_entry = s.get("pending_entry", 0.0)
+            self.pending_limit_price = s.get("pending_limit_price", 0.0)
+            self.active_sl = s.get("active_sl", 0.0)
+            self.active_tp = s.get("active_tp", 0.0)
+            self.active_sl_order_id = s.get("active_sl_order_id")
+            self.position_filled = s.get("position_filled", bool(self.active_sl_order_id))
+            self.lowest_since_setup = s.get("lowest_since_setup", 0.0)
+            self.highest_since_setup = s.get("highest_since_setup", 0.0)
+            self.current_position_size = s.get("current_position_size", 0)
+            self.last_signal = s.get("last_signal", "None")
+            self.breakeven_target = s.get("breakeven_target", 0.0)
+            self.sl_moved_to_entry = s.get("sl_moved_to_entry", False)
+            self.target_1_6_hit = s.get("target_1_6_hit", False)
+            self.target_95_hit = s.get("target_95_hit", False)
+            self.highest_price_in_trade = s.get("highest_price_in_trade", 0.0)
+            self.lowest_price_in_trade = s.get("lowest_price_in_trade", 0.0)
+            self.last_used_bo_time = s.get("last_used_bo_time")
+            self.current_buffer = s.get("current_buffer", 20)
+            self.active_15m_trend = s.get("active_15m_trend", "NONE")
+            self.order_trigger_time = s.get("order_trigger_time", 0.0)
+            self.trigger_candle_time = s.get("trigger_candle_time", 0.0)
+            self.order_revised = s.get("order_revised", False)
+            self.active_tp_order_id = s.get("active_tp_order_id")
+            self.target_price = s.get("target_price", 0.0)
+            # Load Daily Metrics
+            self.daily_date = s.get("daily_date", "")
+            self.daily_wins = s.get("daily_wins", 0)
+            self.daily_losses = s.get("daily_losses", 0)
+            self.daily_bes = s.get("daily_bes", 0)
+            self.trades_after_2_bes = s.get("trades_after_2_bes", 0)
+            self.trade_blocked_today = s.get("trade_blocked_today", False)
+            self.close_order_placed = s.get("close_order_placed", False)
+            self.close_order_time = s.get("close_order_time", 0.0)
+            # Restore Logs & Permanent History
+            self.app_logs = s.get("app_logs", [])[-self.MAX_LOGS:]
+            self.daily_history = s.get("daily_history", {})
+            self.trade_history = s.get("trade_history", [])
+            last_upd = s.get("last_updated_ist", "Unknown")
+            self.add_log(
+                f"🔄 Loaded ({source_used}) | Last Save: {last_upd} | "
+                f"Date: {self.daily_date} (W:{self.daily_wins} L:{self.daily_losses} BE:{self.daily_bes}) | "
+                f"Saved Trades: {len(self.trade_history)}"
+            )
+            if self.trade_state != 0:
+                self.add_log(f"🔄 Previous Status Loaded! Resuming Trade (State: {self.trade_state}, Entry: {self.pending_limit_price:.2f})")
+        else:
+            if os.path.exists(self.STATE_FILE):
+                corrupt_copy = f"{self.STATE_FILE}.corrupt_{int(time.time())}"
+                os.replace(self.STATE_FILE, corrupt_copy)
+                self.add_log(f"⚠️ Corrupted state preserved as {os.path.basename(corrupt_copy)}")
+            else:
+                self.add_log("🆕 First time run: Creating new bot_state.json")
+
+        if self.trade_state == 0:
+            self.sync_exchange_position()
+            self.last_sync_time = time.time()
+
+    # ----------------------------------------------------------------------
+    # OUTCOME RECORDER & RISK MANAGEMENT
+    # ----------------------------------------------------------------------
+    def record_trade_outcome(self, outcome):
+        self.add_log(f"📊 Trade Result Recorded: {outcome}")
+        self.trade_history.append({
+            "closed_at_ist": datetime.now(self.IST).strftime("%d-%m-%Y %I:%M:%S %p"),
+            "date": self.daily_date,
+            "signal": self.last_signal,
+            "entry": round(self.pending_limit_price, 2),
+            "sl": round(self.active_sl, 2),
+            "tp": round(self.target_price, 2),
+            "size": self.current_position_size,
+            "outcome": outcome
+        })
+
+        # If we already have 2 BEs, increment the "extra trades" counter
+        if self.daily_bes >= 2:
+            self.trades_after_2_bes += 1
+
+        if outcome == "WIN":
+            self.daily_wins += 1
+        elif outcome == "LOSS":
+            self.daily_losses += 1
+        elif outcome == "BE":
+            self.daily_bes += 1
+
+        # Evaluate Block Conditions
+        if self.daily_wins >= 2:
+            self.trade_blocked_today = True
+            self.add_log("🚫 Daily Block: 2 Wins Target Reached!")
+        elif self.daily_losses >= 2:
+            self.trade_blocked_today = True
+            self.add_log("🚫 Daily Block: 2 Losses Target Reached!")
+        elif self.daily_bes >= 2 and outcome == "WIN":
+            self.trade_blocked_today = True
+            self.add_log("🚫 Daily Block: 1 Win booked after 2 Break-evens!")
+        elif self.daily_bes >= 2 and self.trades_after_2_bes >= 2:
+            self.trade_blocked_today = True
+            self.add_log("🚫 Daily Block: 2 Extra trades completed after 2 Break-evens!")
+
+        self.save_state()
+
+    # ----------------------------------------------------------------------
+    # TRADE LOGIC & SYNC
+    # ----------------------------------------------------------------------
+    def calculate_position_size(self, ep, slp):
+        price_diff = abs(ep - slp)
+        if price_diff == 0:
+            return 1
+        contracts_by_risk = 1.0 / (price_diff * 0.001)
+        contracts_by_fee = (50 / 84 / 0.0004) / (ep * 0.001)
+        return max(1, int(min(contracts_by_risk, contracts_by_fee)))
+
+    def sync_exchange_position(self):
+        if self.trade_state == 0 and self.CURRENT_PRODUCT_ID:
+            try:
+                pos = self.client.get_position(self.CURRENT_PRODUCT_ID)
+                size = float(pos.get('size', 0))
+                open_orders = self.get_active_orders_direct(self.CURRENT_PRODUCT_ID)
+                if open_orders is None:
+                    return
+                has_limit = False
+                sl_id = None
+                sl_p = 0.0
+                tp_id = None
+                tp_p = 0.0
+                for o in open_orders:
+                    if o.get('stop_order_type') == 'stop_loss_order':
+                        sl_id = o.get('id')
+                        sl_p = float(o.get('stop_price', 0))
+                    elif o.get('order_type') == 'limit_order':
+                        if o.get('reduce_only') == True:
+                            tp_id = o.get('id')
+                            tp_p = float(o.get('limit_price', 0))
+                        else:
+                            has_limit = True
+                            self.pending_limit_price = round(float(o.get('limit_price', 0)), 2)
+                            self.current_position_size = int(o.get('size', 0))
+                            if o.get('side') == 'buy':
+                                self.trade_state = 2
+                                self.last_signal = "BUY"
+                            else:
+                                self.trade_state = -2
+                                self.last_signal = "SELL"
+
+                if abs(size) > 0:
+                    self.position_filled = True
+                    self.current_position_size = int(abs(size))
+                    entry_p = float(pos.get('entry_price', 0))
+                    if entry_p > 0:
+                        self.pending_limit_price = round(entry_p, 2)
+                    self.active_sl_order_id = sl_id
+                    self.active_tp_order_id = tp_id
+                    self.sl_moved_to_entry = False
+                    self.target_95_hit = False
+                    self.close_order_placed = False
+                    self.close_order_time = 0.0
+                    self.highest_price_in_trade = self.pending_limit_price
+                    self.lowest_price_in_trade = self.pending_limit_price
+                    if size > 0:
+                        self.trade_state = 2
+                        self.last_signal = "BUY"
+                        self.active_sl = round(sl_p, 2) if sl_p > 0 else round(self.pending_limit_price * 0.99, 2)
+                        self.breakeven_target = self.pending_limit_price + ((self.pending_limit_price - self.active_sl) * 0.7)
+                        self.target_price = round(tp_p, 2) if tp_p > 0 else round(self.pending_limit_price + ((self.pending_limit_price - self.active_sl) * self.RISK_REWARD), 2)
+                    else:
+                        self.trade_state = -2
+                        self.last_signal = "SELL"
+                        self.active_sl = round(sl_p, 2) if sl_p > 0 else round(self.pending_limit_price * 1.01, 2)
+                        self.breakeven_target = self.pending_limit_price - ((self.active_sl - self.pending_limit_price) * 0.7)
+                        self.target_price = round(tp_p, 2) if tp_p > 0 else round(self.pending_limit_price - ((self.active_sl - self.pending_limit_price) * self.RISK_REWARD), 2)
+                    self.add_log(f"🔄 Auto-Synced Active Exchange Position! Size: {self.current_position_size}$, Entry: {self.pending_limit_price:.2f}")
+                elif has_limit:
+                    self.position_filled = False
+                    self.active_sl_order_id = None
+                    self.active_tp_order_id = None
+                    self.target_price = 0.0
+                    self.close_order_placed = False
+                    self.close_order_time = 0.0
+                    if self.trade_state == 2:
+                        if self.active_sl <= 0 or self.active_sl >= self.pending_limit_price:
+                            self.active_sl = round(self.pending_limit_price * 0.99, 2)
+                        if self.breakeven_target <= self.pending_limit_price:
+                            self.breakeven_target = self.pending_limit_price + ((self.pending_limit_price - self.active_sl) * 0.7)
+                    else:
+                        if self.active_sl <= self.pending_limit_price:
+                            self.active_sl = round(self.pending_limit_price * 1.01, 2)
+                        if self.breakeven_target <= 0 or self.breakeven_target >= self.pending_limit_price:
+                            self.breakeven_target = self.pending_limit_price - ((self.active_sl - self.pending_limit_price) * 0.7)
+                    self.add_log(f"🔄 Auto-Synced Pending Limit Order! Size: {self.current_position_size}$, Limit: {self.pending_limit_price:.2f}")
+            except Exception as e:
+                print(f"⚠️ Sync Position Error: {e}")
+
+    def update_exchange_stop_loss(self, new_sl, current_price):
+        try:
+            if self.active_sl_order_id:
+                try:
+                    self.client.cancel_order(product_id=self.CURRENT_PRODUCT_ID, order_id=self.active_sl_order_id)
+                    self.active_sl_order_id = None
+                    self.add_log("🗑️ Old SL Order Cancelled from Exchange.")
+                except Exception as e:
+                    print(f"⚠️ Old SL Cancel Error: {e}")
+            side = 'sell' if self.trade_state == 2 else 'buy'
+            r = self.place_custom_stop_loss(self.CURRENT_PRODUCT_ID, self.current_position_size, side, new_sl)
+            if 'id' in r:
+                self.active_sl_order_id = r['id']
+                self.add_log(f"🔄 Exchange SL successfully updated to {new_sl:.2f}")
+            elif r.get("error", {}).get("code") == "immediate_execution_stop_order":
+                self.add_log("⚡ Market bounced during API call! Closing at Limit with buffer to lock profit...")
+                self.cancel_all_open_orders()
+                time.sleep(0.3)
+                close_res = self.place_emergency_limit_close(self.CURRENT_PRODUCT_ID, self.current_position_size, side, current_price)
+                if 'id' in close_res:
+                    self.close_order_placed = True
+                    self.close_order_time = time.time()
+                    self.active_sl_order_id = None
+                    self.active_tp_order_id = None
+                    self.add_log("⏳ BE Emergency Close placed. Waiting for Exchange Fill...")
+                else:
+                    self.add_log("⚠️ Emergency close API rejected. Retrying in next cycle...")
+            else:
+                self.active_sl_order_id = None
+        except Exception as e:
+            self.add_log(f"❌ Failed to update Exchange SL: {e}")
+
+    def _bo(self, c, up):
+        cond1 = (c['open'] < c['EMA_21'] < c['close']) if up else (c['open'] > c['EMA_21'] > c['close'])
+        return cond1
+
+    def plot_live_dashboard(self, df, df_15, live_pos_size=0):
+        os.system('cls' if os.name == 'nt' else 'clear')
+        c1 = df.iloc[-2]
+        c15 = df_15.iloc[-2]
+        ema = c1['EMA_21']
+        dist = abs(c1['close'] - c1['EMA_21'])
+        ema_15 = c15['EMA_21']
+        dist_15 = abs(c15['close'] - c15['EMA_21'])
+        tg = (
+            f"📊 *Live Trade Dashboard ({self.PRODUCT_SYMBOL})*\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🌐 *Active IP:* `{self.current_ip}`\n"
+            f"📈 *Daily Stats:* W:`{self.daily_wins}` | L:`{self.daily_losses}` | BE:`{self.daily_bes}`\n"
+            f"🛑 *Blocked Today:* `{self.trade_blocked_today}`\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"⏱️ *15m Trend Signal:* `{self.active_15m_trend}`\n"
+            f"🔹 *Last 15m Candle:*\nO: `{c15['open']:.2f}` | C: `{c15['close']:.2f}`\n"
+            f"H: `{c15['high']:.2f}` | L: `{c15['low']:.2f}`\n"
+            f"🔹 *15m 21 EMA:* `{ema_15:.2f}` (Dist: `{dist_15:.2f}`)\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"⏱️ *3m Entry Setup:*\n🔹 *Last 3m Candle:*\nO: `{c1['open']:.2f}` | C: `{c1['close']:.2f}`\n"
+            f"H: `{c1['high']:.2f}` | L: `{c1['low']:.2f}`\n"
+            f"🔹 *3m 21 EMA:* `{ema:.2f}` (Dist: `{dist:.2f}`)\n"
+            f"🔹 *Executed Signal:* `{self.last_signal}`\n━━━━━━━━━━━━━━━━━━━━━━\n"
         )
-        persist_current_chat()
+        print(f"{'='*60}\n📊 লাইভ ট্রেড ড্যাশবোর্ড ({self.PRODUCT_SYMBOL}) - STRICT Logic (LIVE)\n{'='*60}")
+        print(f"🌐 Active IP: {self.current_ip}")
+        print(f"📈 ডেইলি স্ট্যাটাস: Wins: {self.daily_wins} | Losses: {self.daily_losses} | BEs: {self.daily_bes} | Blocked: {self.trade_blocked_today}\n{'-'*60}")
+        print(f"⏱️ [15m TREND SIGNAL]: {self.active_15m_trend}\n🔹 15m Candle -> Open: {c15['open']:.2f} | Close: {c15['close']:.2f} | High: {c15['high']:.2f} | Low: {c15['low']:.2f}\n🔹 15m 21 EMA: {ema_15:.2f} | Distance: {dist_15:.2f} points\n{'-'*60}")
+        print(f"⏱ [3m ENTRY SETUP]:\n🔹 3m Candle -> Open: {c1['open']:.2f} | Close: {c1['close']:.2f} | High: {c1['high']:.2f} | Low: {c1['low']:.2f}\n🔹 3m 21 EMA: {ema:.2f} | Distance: {dist:.2f} points\n🔹 Last Executed Signal -> {self.last_signal}\n{'-'*60}")
+        if self.trade_state in [2, -2]:
+            if not self.position_filled:
+                s_str = "BUY ORDER PLACED (Unfilled)" if self.trade_state == 2 else "SELL ORDER PLACED (Unfilled)"
+                print(f"⏳ [{s_str}]\n -> Waiting for Fill at: {self.pending_limit_price:.2f}")
+                tg += f"⏳ *[{s_str}]*\n↳ Waiting for Fill at: `{self.pending_limit_price:.2f}`\n"
+            else:
+                s_str, emoji = ("ACTIVE BUY", "🟢") if self.trade_state == 2 else ("ACTIVE SELL", "🔴")
+                print(f"{emoji} [{s_str}] | Size: {self.current_position_size} USD\n -> Entry: {self.pending_limit_price:.2f} | Current SL: {self.active_sl:.2f} | TP: {self.target_price:.2f}")
+                tg += f"{emoji} *[{s_str}]* | Size: `{self.current_position_size}$`\n↳ Entry: `{self.pending_limit_price:.2f}` | SL: `{self.active_sl:.2f}` | TP: `{self.target_price:.2f}`\n"
+            msg = "🛡 [SL Trailed to Entry (Breakeven)]" if self.sl_moved_to_entry else ""
+            if msg:
+                print(f" {msg}")
+                tg += f"{msg.split('[')[0]} *[{msg.split('[')[1].replace(']','')}]*\n"
+        elif self.trade_state in [1, -1]:
+            t = "BUY" if self.trade_state == 1 else "SELL"
+            print(f"🎯 [{t} SETUP ARMED] Target Entry: {self.pending_entry:.2f} | Limit Line: {self.pending_limit_price:.2f}")
+            tg += f"🎯 *[{t} SETUP ARMED]*\n↳ Target: `{self.pending_entry:.2f}` | Limit: `{self.pending_limit_price:.2f}`\n"
+        else:
+            print("💤 No Active Trade. Bot is waiting for setup...")
+            tg += "💤 *No Active Trade.* Waiting...\n"
+        print(f"\n[Exchange Data] Position Size: {live_pos_size}")
+        print("="*60 + "\n📝 লাইভ নোটিফিকেশন / লগস:")
+        for log in self.app_logs:
+            print(log)
+        print("="*60)
+        tg += "━━━━━━━━━━━━━━━━━━━━━━\n📝 *Recent Logs:*\n" + "\n".join(f"`{l}`" for l in self.app_logs[-3:])
+        if tg != self.last_tg_dashboard_msg:
+            if not self.trade_blocked_today:
+                plt.figure(figsize=(10, 4))
+                plt.plot(df['close'], label='3m Close Price', color='black', alpha=0.5)
+                plt.plot(df['EMA_21'], label='3m 21 EMA', color='red', lw=1.5)
+                if self.trade_state in [2, -2]:
+                    plt.axhline(self.pending_limit_price, color='blue', ls='--', label='Entry')
+                    plt.axhline(self.active_sl, color='red', ls='-', lw=2, label='SL')
+                    if self.target_price > 0:
+                        plt.axhline(self.target_price, color='green', ls='-', lw=2, label='TP')
+                plt.title(f"EMA Strategy: {self.PRODUCT_SYMBOL} (Trend: {self.active_15m_trend})")
+                plt.legend(loc='upper left')
+                plt.grid(True, alpha=0.3)
+                self.send_telegram_photo(tg)
+                plt.close('all')
+            self.last_tg_dashboard_msg = tg
+
+    def check_ema_strategy(self):
+        # --- Daily Resets (Old Day Archived, Never Deleted) ---
+        current_date = datetime.now(self.IST).date().isoformat()
+        if self.daily_date != current_date:
+            if self.daily_date:
+                self.daily_history[self.daily_date] = {
+                    "wins": self.daily_wins,
+                    "losses": self.daily_losses,
+                    "bes": self.daily_bes,
+                    "blocked": self.trade_blocked_today
+                }
+            self.daily_date = current_date
+            self.daily_wins = 0
+            self.daily_losses = 0
+            self.daily_bes = 0
+            self.trades_after_2_bes = 0
+            self.trade_blocked_today = False
+            self.add_log("📅 New Trading Day Started! Counters and Blocks Reset.")
+            self.save_state()
+
+        if self.trade_state == 0 and (time.time() - self.last_sync_time >= 15):
+            self.sync_exchange_position()
+            self.last_sync_time = time.time()
+
+        df = self.fetch_live_data()
+        if self.last_df_15 is None or (time.time() - self.last_15m_fetch_time >= 15):
+            fresh_15 = self.fetch_live_data_15m()
+            if fresh_15 is not None and len(fresh_15) >= 25:
+                fresh_15['EMA_21'] = fresh_15['close'].ewm(span=self.EMA_LEN, adjust=False).mean()
+                # 15m Trend Logic
+                for i in range(1, len(fresh_15) - 1):
+                    c0 = fresh_15.iloc[i-1]
+                    c1_15 = fresh_15.iloc[i]
+                    c2_15 = fresh_15.iloc[i+1]
+                    if (c0['open'] < c0['EMA_21'] and c0['close'] > c0['EMA_21']) and (c1_15['close'] > c1_15['EMA_21'] and c2_15['close'] > c2_15['EMA_21']):
+                        self.active_15m_trend = "BUY"
+                    if (c0['open'] > c0['EMA_21'] and c0['close'] < c0['EMA_21']) and (c1_15['close'] < c1_15['EMA_21'] and c2_15['close'] < c2_15['EMA_21']):
+                        self.active_15m_trend = "SELL"
+                self.last_df_15 = fresh_15
+                self.last_15m_fetch_time = time.time()
+        df_15 = self.last_df_15
+
+        if df is None or len(df) < 22 or df_15 is None or len(df_15) < 25:
+            return
+
+        df['EMA_21'] = df['close'].ewm(span=self.EMA_LEN, adjust=False).mean()
+        prev_close = df['close'].shift(1)
+        tr = pd.concat([
+            df['high'] - df['low'],
+            (df['high'] - prev_close).abs(),
+            (df['low'] - prev_close).abs()
+        ], axis=1).max(axis=1)
+        df['ATR_14'] = tr.ewm(alpha=1/14, adjust=False).mean()
+        atr_val = float(df['ATR_14'].iloc[-2])
+        if pd.notna(atr_val) and atr_val > 0:
+            self.current_atr = atr_val
+
+        lv = df.iloc[-1]
+        c1 = df.iloc[-2]
+        c2 = df.iloc[-3]
+        c3 = df.iloc[-4]
+        c4 = df.iloc[-5]
+
+        ct, lv_c, lv_h, lv_l, lv_ema = lv['time'], lv['close'], lv['high'], lv['low'], lv['EMA_21']
+        st, c1_c, c1_o, c1_h, c1_l, c1_ema = c1['time'], c1['close'], c1['open'], c1['high'], c1['low'], c1['EMA_21']
+
+        # Setup Logic
+        bo2_b = self._bo(c2, 1)
+        bo3_b = self._bo(c3, 1) and c2['close'] > c2['EMA_21']
+        bo4_b = self._bo(c4, 1) and c2['close'] > c2['EMA_21'] and c3['close'] > c3['EMA_21']
+        buy_setup = (c1_c < c1_o and c1_c > c1_ema) and (bo2_b or bo3_b or bo4_b) and (self.active_15m_trend == "BUY")
+        bo_time_buy = c2['time'] if bo2_b else (c3['time'] if bo3_b else (c4['time'] if bo4_b else None))
+
+        bo2_s = self._bo(c2, 0)
+        bo3_s = self._bo(c3, 0) and c2['close'] < c2['EMA_21']
+        bo4_s = self._bo(c4, 0) and c2['close'] < c2['EMA_21'] and c3['close'] < c3['EMA_21']
+        sell_setup = (c1_c > c1_o and c1_c < c1_ema) and (bo2_s or bo3_s or bo4_s) and (self.active_15m_trend == "SELL")
+        bo_time_sell = c2['time'] if bo2_s else (c3['time'] if bo3_s else (c4['time'] if bo4_s else None))
+
+        live_pos_size = 0.0
+        try:
+            if self.trade_state in [2, -2]:
+                try:
+                    pos_data = self.client.get_position(self.CURRENT_PRODUCT_ID)
+                    live_pos_size = abs(float(pos_data.get('size', 0)))
+                    pos_entry_price = float(pos_data.get('entry_price', 0))
+                except Exception as e:
+                    print(f"⚠️ Exchange Pos Size Error: {e}")
+                    return
+
+                if live_pos_size > 0:
+                    self.zero_reads = 0
+                    side = 'sell' if self.trade_state == 2 else 'buy'
+
+                    # 1. First-time fill initialization (runs only once per trade)
+                    if not self.position_filled:
+                        # Partial fill protection: baki entry order thakle cancel kore final position size abar read kora hoy
+                        self.cancel_entry_orders_only()
+                        try:
+                            pos_data = self.client.get_position(self.CURRENT_PRODUCT_ID)
+                            live_pos_size = abs(float(pos_data.get('size', 0)))
+                            pos_entry_price = float(pos_data.get('entry_price', 0))
+                        except Exception as e:
+                            print(f"⚠️ Exchange Pos Re-read Error: {e}")
+                            return
+                        if live_pos_size <= 0:
+                            return
+
+                        self.position_filled = True
+                        self.current_position_size = int(live_pos_size)
+                        if pos_entry_price > 0:
+                            if self.trade_state == 2 and pos_entry_price > self.pending_limit_price + 0.01:
+                                self.pending_limit_price = pos_entry_price
+                                self.breakeven_target = pos_entry_price + ((pos_entry_price - self.active_sl) * 0.7)
+                                self.add_log(f"🔄 Entry adjusted to worse fill (BUY): {pos_entry_price:.2f}")
+                            elif self.trade_state == -2 and pos_entry_price < self.pending_limit_price - 0.01:
+                                self.pending_limit_price = pos_entry_price
+                                self.breakeven_target = pos_entry_price - ((self.active_sl - pos_entry_price) * 0.7)
+                                self.add_log(f"🔄 Entry adjusted to worse fill (SELL): {pos_entry_price:.2f}")
+
+                        if self.trade_state == 2:
+                            self.target_price = round(self.pending_limit_price + ((self.pending_limit_price - self.active_sl) * self.RISK_REWARD), 2)
+                            self.highest_price_in_trade = max(self.pending_limit_price, lv_h)
+                        else:
+                            self.target_price = round(self.pending_limit_price - ((self.active_sl - self.pending_limit_price) * self.RISK_REWARD), 2)
+                            self.lowest_price_in_trade = min(self.pending_limit_price, lv_l)
+
+                    # 2. Ensure SL order is placed (retries safely without recalculating TP)
+                    if self.active_sl_order_id is None and not self.close_order_placed:
+                        r = self.place_custom_stop_loss(self.CURRENT_PRODUCT_ID, self.current_position_size, side, self.active_sl)
+                        if 'id' in r:
+                            self.active_sl_order_id = r['id']
+                            self.add_log(f"✅ SL placed on Exchange at {self.active_sl:.2f}")
+                        elif r.get("error", {}).get("code") == "immediate_execution_stop_order":
+                            self.add_log("⚡ Price already crossed SL during placement! Firing Emergency Close...")
+                            self.cancel_all_open_orders()
+                            time.sleep(0.3)
+                            close_res = self.place_emergency_limit_close(self.CURRENT_PRODUCT_ID, self.current_position_size, side, lv_c)
+                            if 'id' in close_res:
+                                self.close_order_placed = True
+                                self.close_order_time = time.time()
+                                self.active_tp_order_id = None
+
+                    # 3. Ensure TP order is placed (retries safely if initial TP API call failed)
+                    if self.active_tp_order_id is None and self.target_price > 0 and not self.close_order_placed:
+                        tp_res = self.place_custom_take_profit(self.CURRENT_PRODUCT_ID, self.current_position_size, side, self.target_price)
+                        if 'id' in tp_res:
+                            self.active_tp_order_id = tp_res['id']
+                            self.add_log(f"🎯 {self.RISK_REWARD}R Take Profit Limit Order placed at {self.target_price:.2f}")
+
+                    # 4. Active Trade Monitoring (BUY)
+                    if self.trade_state == 2:
+                        self.highest_price_in_trade = max(self.highest_price_in_trade, lv_h)
+                        if self.target_price > 0 and not self.target_95_hit:
+                            win_95_level = self.pending_limit_price + ((self.target_price - self.pending_limit_price) * 0.95)
+                            if lv_h >= win_95_level or self.highest_price_in_trade >= win_95_level:
+                                self.target_95_hit = True
+                                self.add_log(f"✅ 95% Target Reached ({win_95_level:.2f})! Trade locked as WIN.")
+
+                        if self.close_order_placed:
+                            if time.time() - self.close_order_time >= 5:
+                                self.add_log("⚡ Emergency Close unfilled after 5s! Re-pricing Close Order...")
+                                self.cancel_all_open_orders()
+                                time.sleep(0.3)
+                                close_res = self.place_emergency_limit_close(self.CURRENT_PRODUCT_ID, self.current_position_size, 'sell', lv_c)
+                                if 'id' in close_res:
+                                    self.close_order_time = time.time()
+                                else:
+                                    self.close_order_placed = False
+                        elif (lv_c <= self.active_sl) or (self.active_tp_order_id is None and self.target_price > 0 and lv_c >= self.target_price):
+                            self.add_log("⚡ Emergency: Price crossed SL/TP! Placing Close Order...")
+                            self.cancel_all_open_orders()
+                            time.sleep(0.5)
+                            close_res = self.place_emergency_limit_close(self.CURRENT_PRODUCT_ID, self.current_position_size, 'sell', lv_c)
+                            if 'id' in close_res:
+                                self.close_order_placed = True
+                                self.close_order_time = time.time()
+                                self.active_sl_order_id = None
+                                self.active_tp_order_id = None
+                                self.add_log("⏳ Close Order placed. Waiting for Exchange to Fill...")
+                            else:
+                                self.add_log("⚠️ Emergency close API rejected. Retrying in next cycle...")
+                        elif not self.sl_moved_to_entry and lv_h >= self.breakeven_target:
+                            if lv_c <= self.pending_limit_price:
+                                self.add_log("⚡ Price bounced past Entry! Closing at Limit with buffer to secure Break-even...")
+                                self.active_sl = round(self.pending_limit_price, 2)
+                                self.sl_moved_to_entry = True
+                                self.cancel_all_open_orders()
+                                time.sleep(0.3)
+                                close_res = self.place_emergency_limit_close(self.CURRENT_PRODUCT_ID, self.current_position_size, 'sell', lv_c)
+                                if 'id' in close_res:
+                                    self.close_order_placed = True
+                                    self.close_order_time = time.time()
+                                    self.active_sl_order_id = None
+                                    self.active_tp_order_id = None
+                                    self.add_log("⏳ BE Close Order placed. Waiting for Exchange Fill...")
+                                else:
+                                    self.add_log("⚠️ BE close API rejected. Retrying in next cycle...")
+                            else:
+                                self.active_sl = round(self.pending_limit_price, 2)
+                                self.sl_moved_to_entry = True
+                                self.add_log("🛡️ Price reached 0.7R target. SL moved to Entry.")
+                                self.update_exchange_stop_loss(self.active_sl, lv_c)
+
+                    # 5. Active Trade Monitoring (SELL)
+                    elif self.trade_state == -2:
+                        self.lowest_price_in_trade = lv_l if self.lowest_price_in_trade == 0 else min(self.lowest_price_in_trade, lv_l)
+                        if self.target_price > 0 and not self.target_95_hit:
+                            win_95_level = self.pending_limit_price - ((self.pending_limit_price - self.target_price) * 0.95)
+                            if lv_l <= win_95_level or self.lowest_price_in_trade <= win_95_level:
+                                self.target_95_hit = True
+                                self.add_log(f"✅ 95% Target Reached ({win_95_level:.2f})! Trade locked as WIN.")
+
+                        if self.close_order_placed:
+                            if time.time() - self.close_order_time >= 5:
+                                self.add_log("⚡ Emergency Close unfilled after 5s! Re-pricing Close Order...")
+                                self.cancel_all_open_orders()
+                                time.sleep(0.3)
+                                close_res = self.place_emergency_limit_close(self.CURRENT_PRODUCT_ID, self.current_position_size, 'buy', lv_c)
+                                if 'id' in close_res:
+                                    self.close_order_time = time.time()
+                                else:
+                                    self.close_order_placed = False
+                        elif (lv_c >= self.active_sl) or (self.active_tp_order_id is None and self.target_price > 0 and lv_c <= self.target_price):
+                            self.add_log("⚡ Emergency: Price crossed SL/TP! Placing Close Order...")
+                            self.cancel_all_open_orders()
+                            time.sleep(0.5)
+                            close_res = self.place_emergency_limit_close(self.CURRENT_PRODUCT_ID, self.current_position_size, 'buy', lv_c)
+                            if 'id' in close_res:
+                                self.close_order_placed = True
+                                self.close_order_time = time.time()
+                                self.active_sl_order_id = None
+                                self.active_tp_order_id = None
+                                self.add_log("⏳ Close Order placed. Waiting for Exchange to Fill...")
+                            else:
+                                self.add_log("⚠️ Emergency close API rejected. Retrying in next cycle...")
+                        elif not self.sl_moved_to_entry and lv_l <= self.breakeven_target:
+                            if lv_c >= self.pending_limit_price:
+                                self.add_log("⚡ Price bounced past Entry! Closing at Limit with buffer to secure Break-even...")
+                                self.active_sl = round(self.pending_limit_price, 2)
+                                self.sl_moved_to_entry = True
+                                self.cancel_all_open_orders()
+                                time.sleep(0.3)
+                                close_res = self.place_emergency_limit_close(self.CURRENT_PRODUCT_ID, self.current_position_size, 'buy', lv_c)
+                                if 'id' in close_res:
+                                    self.close_order_placed = True
+                                    self.close_order_time = time.time()
+                                    self.active_sl_order_id = None
+                                    self.active_tp_order_id = None
+                                    self.add_log("⏳ BE Close Order placed. Waiting for Exchange Fill...")
+                                else:
+                                    self.add_log("⚠️ BE close API rejected. Retrying in next cycle...")
+                            else:
+                                self.active_sl = round(self.pending_limit_price, 2)
+                                self.sl_moved_to_entry = True
+                                self.add_log("🛡️ Price reached 0.7R target. SL moved to Entry.")
+                                self.update_exchange_stop_loss(self.active_sl, lv_c)
+
+                else:  # live_pos_size == 0
+                    if self.position_filled:
+                        # Faulty/empty API read protection: 3 ta consecutive zero read (~6s) hole tobei trade closed dhora hobe
+                        self.zero_reads += 1
+                        if self.zero_reads < 3:
+                            return
+                        self.zero_reads = 0
+
+                        # Trade Closed on Exchange (handles cleanly even if SL order_id was None)
+                        self.add_log("🛑 Trade Closed on Exchange (TP/SL Hit or Manually Closed).")
+                        self.cancel_all_open_orders()
+
+                        # Evaluate Win/Loss/BE for Exchange Close (95% Target = WIN)
+                        outcome = "BE"
+                        if self.trade_state == 2:
+                            win_95_level = self.pending_limit_price + ((self.target_price - self.pending_limit_price) * 0.95) if self.target_price > 0 else 0
+                            if self.target_95_hit or (win_95_level > 0 and (lv_h >= win_95_level or c1_h >= win_95_level or self.highest_price_in_trade >= win_95_level)):
+                                outcome = "WIN"
+                            elif self.sl_moved_to_entry:
+                                outcome = "BE"
+                            else:
+                                outcome = "LOSS"
+                        elif self.trade_state == -2:
+                            win_95_level = self.pending_limit_price - ((self.pending_limit_price - self.target_price) * 0.95) if self.target_price > 0 else 0
+                            if self.target_95_hit or (win_95_level > 0 and (lv_l <= win_95_level or c1_l <= win_95_level or (self.lowest_price_in_trade > 0 and self.lowest_price_in_trade <= win_95_level))):
+                                outcome = "WIN"
+                            elif self.sl_moved_to_entry:
+                                outcome = "BE"
+                            else:
+                                outcome = "LOSS"
+
+                        self.record_trade_outcome(outcome)
+                        self.reset_trade_variables()
+                    else:
+                        # Pending Unfilled Entry Order Management
+                        try:
+                            open_orders = self.get_active_orders_direct(self.CURRENT_PRODUCT_ID)
+                            if open_orders is None:
+                                return
+                            if len(open_orders) == 0:
+                                # Re-check position once in case order filled between API calls
+                                recheck_size = abs(float(self.client.get_position(self.CURRENT_PRODUCT_ID).get('size', 0)))
+                                if recheck_size == 0:
+                                    self.add_log("🚫 Pending Entry Order no longer open on exchange. Resetting setup.")
+                                    self.reset_trade_variables()
+                            elif self.trade_state == 2 and lv_h >= self.breakeven_target:
+                                self.cancel_all_open_orders()
+                                self.add_log("🛑 Price reached 0.7R without filling Buy Order. Cancelling Setup.")
+                                self.reset_trade_variables()
+                            elif self.trade_state == -2 and lv_l <= self.breakeven_target:
+                                self.cancel_all_open_orders()
+                                self.add_log("🛑 Price reached 0.7R without filling Sell Order. Cancelling Setup.")
+                                self.reset_trade_variables()
+                            else:
+                                # Candle-based revision logic
+                                if ct > self.trigger_candle_time and self.trigger_candle_time > 0 and not self.order_revised:
+                                    revised_p = round(self.pending_limit_price + 0.20, 2) if self.trade_state == 2 else round(self.pending_limit_price - 0.20, 2)
+                                    current_ord_p = float(open_orders[0].get('limit_price', self.pending_limit_price))
+                                    if abs(current_ord_p - revised_p) > 0.1:
+                                        self.cancel_all_open_orders()
+                                        # Race protection: cancel er por position + open order abar verify kora hoy
+                                        try:
+                                            chk_size = abs(float(self.client.get_position(self.CURRENT_PRODUCT_ID).get('size', 0)))
+                                        except Exception as chk_err:
+                                            self.add_log(f"⚠️ Revision paused: position re-check failed ({chk_err}). Retrying next cycle...")
+                                            return
+                                        if chk_size > 0:
+                                            # Cancel er majhkhane purano order fill hoye geche, notun order place korbo na
+                                            self.order_revised = True
+                                            self.add_log("⚠️ Entry filled during revision! Revised order skipped, handling fill...")
+                                            return
+                                        still_open = self.get_active_orders_direct(self.CURRENT_PRODUCT_ID)
+                                        if still_open is None or len(still_open) > 0:
+                                            # Cancel fail hoyeche ba verify kora jay nai, double order avoid korte skip
+                                            self.add_log("⚠️ Old entry order still open after cancel. Revised order skipped, retrying next cycle...")
+                                            return
+
+                                        self.pending_limit_price = revised_p
+                                        if self.trade_state == 2:
+                                            self.breakeven_target = revised_p + ((revised_p - self.active_sl) * 0.7)
+                                        else:
+                                            self.breakeven_target = revised_p - ((self.active_sl - revised_p) * 0.7)
+
+                                        side = 'buy' if self.trade_state == 2 else 'sell'
+                                        rev_placed = False
+                                        try:
+                                            rev_res = self.client.place_order(
+                                                product_id=self.CURRENT_PRODUCT_ID,
+                                                size=self.current_position_size,
+                                                side=side,
+                                                order_type=OrderType.LIMIT,
+                                                limit_price=str(revised_p),
+                                                post_only=True
+                                            )
+                                            rev_placed = isinstance(rev_res, dict) and bool(rev_res.get('id'))
+                                        except Exception as post_err:
+                                            self.add_log(f"❌ Revised Limit Order rejected: {post_err}")
+
+                                        if rev_placed:
+                                            self.order_revised = True
+                                            self.add_log(f"⚡ Slippage candle closed! Revised Limit Order placed at {revised_p:.2f} (+/- 0.20 pts). Targets updated.")
+                                        else:
+                                            self.add_log("🚫 Revised Order could not be placed. Resetting Setup to avoid stuck state.")
+                                            self.reset_trade_variables()
+                        except Exception as e:
+                            print(f"⚠️ Open Orders Checking Error: {e}")
+
+            elif self.trade_state == 1:
+                self.lowest_since_setup = min(self.lowest_since_setup, c1_l, lv_l)
+                if (ct - self.setup_bar_time) / 180 > 3 or c1_c < c1_ema:
+                    self.trade_state = 0
+                    self.add_log("🚫 Buy Setup Cancelled (Closed below EMA).")
+                elif self.lowest_since_setup <= self.pending_entry and lv_h >= self.pending_limit_price:
+                    self.active_sl = round(self.lowest_since_setup - self.current_buffer, 2)
+                    self.breakeven_target = self.pending_limit_price + ((self.pending_limit_price - self.active_sl) * 0.7)
+                    self.sl_moved_to_entry = False
+                    self.target_1_6_hit = False
+                    self.target_95_hit = False
+                    self.close_order_placed = False
+                    self.close_order_time = 0.0
+                    self.highest_price_in_trade = self.pending_limit_price
+                    self.current_position_size = self.calculate_position_size(self.pending_limit_price, self.active_sl)
+                    self.add_log("🚀 BUY Triggered! Exact Execution at Limit Price...")
+                    ord_res = None
+                    ord_exc = None
+                    try:
+                        ord_res = self.client.place_order(
+                            product_id=self.CURRENT_PRODUCT_ID,
+                            size=self.current_position_size,
+                            side='buy',
+                            order_type=OrderType.LIMIT,
+                            limit_price=str(round(self.pending_limit_price, 2))
+                        )
+                    except Exception as ord_err:
+                        ord_exc = ord_err
+
+                    if ord_exc is not None:
+                        # Order exchange-e chole gele-o duplicate hobe na: state 0 + save, tarpor sync_exchange_position adopt korbe
+                        self.add_log(f"⚠️ BUY Entry Order API Error: {ord_exc}. Syncing with Exchange...")
+                        self.trigger_candle_time = ct
+                        self.order_trigger_time = time.time()
+                        self.order_revised = False
+                        self.trade_state = 0
+                        self.last_sync_time = 0.0
+                        self.save_state()
+                    elif isinstance(ord_res, dict) and ord_res.get('id'):
+                        self.active_tp = ct
+                        self.trigger_candle_time = ct
+                        self.order_trigger_time = time.time()
+                        self.order_revised = False
+                        self.position_filled = False
+                        self.active_sl_order_id = None
+                        self.trade_state = 2
+                        self.last_signal = "BUY"
+                        self.active_tp_order_id = None
+                        self.target_price = 0.0
+                    else:
+                        self.add_log(f"❌ BUY Entry Order Rejected by Exchange: {ord_res}")
+                        self.trade_state = 0
+
+            elif self.trade_state == -1:
+                self.highest_since_setup = max(self.highest_since_setup, c1_h, lv_h)
+                if (ct - self.setup_bar_time) / 180 > 3 or c1_c > c1_ema:
+                    self.trade_state = 0
+                    self.add_log("🚫 Sell Setup Cancelled (Closed above EMA).")
+                elif self.highest_since_setup >= self.pending_entry and lv_l <= self.pending_limit_price:
+                    self.active_sl = round(self.highest_since_setup + self.current_buffer, 2)
+                    self.breakeven_target = self.pending_limit_price - ((self.active_sl - self.pending_limit_price) * 0.7)
+                    self.sl_moved_to_entry = False
+                    self.target_1_6_hit = False
+                    self.target_95_hit = False
+                    self.close_order_placed = False
+                    self.close_order_time = 0.0
+                    self.lowest_price_in_trade = self.pending_limit_price
+                    self.current_position_size = self.calculate_position_size(self.pending_limit_price, self.active_sl)
+                    self.add_log("🔻 SELL Triggered! Exact Execution at Limit Price...")
+                    ord_res = None
+                    ord_exc = None
+                    try:
+                        ord_res = self.client.place_order(
+                            product_id=self.CURRENT_PRODUCT_ID,
+                            size=self.current_position_size,
+                            side='sell',
+                            order_type=OrderType.LIMIT,
+                            limit_price=str(round(self.pending_limit_price, 2))
+                        )
+                    except Exception as ord_err:
+                        ord_exc = ord_err
+
+                    if ord_exc is not None:
+                        # Order exchange-e chole gele-o duplicate hobe na: state 0 + save, tarpor sync_exchange_position adopt korbe
+                        self.add_log(f"⚠️ SELL Entry Order API Error: {ord_exc}. Syncing with Exchange...")
+                        self.trigger_candle_time = ct
+                        self.order_trigger_time = time.time()
+                        self.order_revised = False
+                        self.trade_state = 0
+                        self.last_sync_time = 0.0
+                        self.save_state()
+                    elif isinstance(ord_res, dict) and ord_res.get('id'):
+                        self.active_tp = ct
+                        self.trigger_candle_time = ct
+                        self.order_trigger_time = time.time()
+                        self.order_revised = False
+                        self.position_filled = False
+                        self.active_sl_order_id = None
+                        self.trade_state = -2
+                        self.last_signal = "SELL"
+                        self.active_tp_order_id = None
+                        self.target_price = 0.0
+                    else:
+                        self.add_log(f"❌ SELL Entry Order Rejected by Exchange: {ord_res}")
+                        self.trade_state = 0
+
+            # --- Check if Blocked before looking for setups ---
+            if self.trade_state == 0 and not self.trade_blocked_today:
+                now_time = datetime.now(self.IST).time()
+                if dt_time(12, 0) <= now_time <= dt_time(21, 30):
+                    if buy_setup and st != self.setup_bar_time and bo_time_buy != self.last_used_bo_time:
+                        self.current_buffer = int(abs(c1_h - c1_l) // 5 + 1) * 0.8272
+                        self.trade_state = 1
+                        self.setup_bar_time = st
+                        self.pending_entry = c1_c
+                        self.pending_limit_price = round(c1_h + self.current_buffer, 2)
+                        self.lowest_since_setup = min(c1_l, lv_l)
+                        self.last_used_bo_time = bo_time_buy
+                        self.add_log(f"🔎 BUY SETUP FOUND: Limit={self.pending_limit_price:.2f} (Buffer: {self.current_buffer:.2f})")
+                    elif sell_setup and st != self.setup_bar_time and bo_time_sell != self.last_used_bo_time:
+                        self.current_buffer = int(abs(c1_h - c1_l) // 5 + 1) * 0.8272
+                        self.trade_state = -1
+                        self.setup_bar_time = st
+                        self.pending_entry = c1_c
+                        self.pending_limit_price = round(c1_l - self.current_buffer, 2)
+                        self.highest_since_setup = max(c1_h, lv_h)
+                        self.last_used_bo_time = bo_time_sell
+                        self.add_log(f"🔎 SELL SETUP FOUND: Limit={self.pending_limit_price:.2f} (Buffer: {self.current_buffer:.2f})")
+
+        except Exception as e:
+            self.add_log(f"❌ ট্রেড লজিক এরর: {e}")
+
+        self.save_state()
+        self.plot_live_dashboard(df, df_15, live_pos_size)
+
+    def run(self):
+        while True:
+            try:
+                # --- Startup Check: Ensure Product ID is loaded ---
+                if getattr(self, 'CURRENT_PRODUCT_ID', None) is None:
+                    self.add_log("🔄 Fetching Product ID from Exchange...")
+                    self.CURRENT_PRODUCT_ID = self.get_correct_product_id(self.PRODUCT_SYMBOL)
+                    if not self.CURRENT_PRODUCT_ID:
+                        print("⚠️ Cannot get Product ID (Network Issue?). Retrying in 10s...")
+                        time.sleep(10)
+                        continue
+
+                self.load_state()
+                ip_addr = self.fetch_public_ip()
+                self.current_ip = ip_addr if ip_addr else "Unknown"
+                self.start_ip_monitor()
+                self.add_log(f"✅ Bot Started cleanly with Bulletproof OOP. | 🌐 IP: {self.current_ip}")
+                while True:
+                    self.check_ema_strategy()
+                    time.sleep(2)
+            except KeyboardInterrupt:
+                self.send_telegram_message("🛑 *Alert:* বট ম্যানুয়ালি বন্ধ করা হয়েছে (KeyboardInterrupt)!")
+                print("\n🛑 বট ম্যানুয়ালি বন্ধ করা হয়েছে।")
+                time.sleep(2)
+                sys.exit(0)
+            except Exception as e:
+                try:
+                    self.send_telegram_message(f"❌ *Alert:* বট ক্র্যাশ করেছে (Bot Crashed)!\nError: `{e}`\n🔄 5 Second por Auto-Restart hobe...")
+                except:
+                    pass
+                print(f"\n❌ Error: `{e}`. Auto-restarting in 5 seconds...")
+                time.sleep(5)
+
+
+if __name__ == "__main__":
+    def safe_exit(signum, frame):
+        try:
+            bot_token = os.getenv('TELEGRAM_BOT_TOKEN')
+            chat_id = os.getenv('TELEGRAM_CHAT_ID')
+            if bot_token and chat_id:
+                requests.post(
+                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                    data={"chat_id": chat_id, "text": "🛑 *Alert:* সার্ভার থেকে বট ম্যানুয়ালি Kill বা বন্ধ করা হয়েছে!", "parse_mode": "Markdown"},
+                    timeout=3
+                )
+        except:
+            pass
+        print("\n🛑 সার্ভার থেকে বট ম্যানুয়ালি Kill বা বন্ধ করা হয়েছে!")
+        time.sleep(1)
+        sys.exit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, safe_exit)
+    except Exception as e:
+        print(f"⚠️ Signal Assign Error: {e}")
+
+    # --- SUPREME OUTER LOOP (NEVER DIE) ---
+    while True:
+        try:
+            bot = DeltaEMABot()
+            bot.run()
+        except KeyboardInterrupt:
+            safe_exit(None, None)
+        except SystemExit:
+            break
+        except Exception as e:
+            print(f"CRITICAL ERROR in Main: {e}. Restarting bot core in 10 seconds...")
+            time.sleep(10)
