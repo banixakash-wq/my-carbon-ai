@@ -6,7 +6,8 @@ from google import genai
 from google.genai import types
 
 # ১. Render এবং Streamlit উভয় জায়গা থেকেই API Key নেওয়ার ব্যবস্থা
-API_KEY = os.environ.get("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY")
+raw_key = os.environ.get("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
+API_KEY = raw_key.strip().strip('"').strip("'")
 client = genai.Client(api_key=API_KEY)
 
 # ২. ওয়েব ইন্টারফেস সেটআপ
