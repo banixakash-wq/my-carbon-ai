@@ -5,7 +5,7 @@ from ddgs import DDGS
 from google import genai
 from google.genai import types
 
-# ১. Render এবং Streamlit উভয় জায়গা থেকেই API Key নেওয়ার ব্যবস্থা (বাড়তি স্পেস/কোটেশন পরিষ্কার সহ)
+# ১. Render এবং Streamlit উভয় জায়গা থেকেই API Key নেওয়ার ব্যবস্থা
 raw_key = os.environ.get("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
 API_KEY = raw_key.strip().strip('"').strip("'")
 client = genai.Client(api_key=API_KEY)
@@ -13,6 +13,18 @@ client = genai.Client(api_key=API_KEY)
 # ২. ওয়েব ইন্টারফেস সেটআপ
 st.set_page_config(page_title="Personal Carbon AI", page_icon="🧠", layout="wide")
 st.title("🧠 আমার পার্সোনাল Carbon AI")
+
+# সাইডবারে কোড ফাইল আপলোড করার অপশন
+with st.sidebar:
+    st.header("📂 কোড ফাইল আপলোড")
+    uploaded_file = st.file_uploader(
+        "বিশ্লেষণের জন্য কোড ফাইল দিন", 
+        type=["py", "js", "html", "css", "json", "txt", "cpp", "java", "ts"]
+    )
+    uploaded_code_context = ""
+    if uploaded_file is not None:
+        uploaded_code_context = uploaded_file.read().decode("utf-8", errors="ignore")
+        st.success(f"'{uploaded_file.name}' লোড হয়েছে!")
 
 # ৩. মেমোরি (চ্যাট হিস্ট্রি সংরক্ষণ)
 if "messages" not in st.session_state:
@@ -53,15 +65,15 @@ def manage_local_file(action: str, filename: str, content: str = "") -> str:
 
 carbon_tools = [web_search, execute_python_code, manage_local_file]
 
-# ৫. Carbon AI-এর মূল ব্রেইন ও ইন্সট্রাকশন
+# ৫. Carbon AI-এর আপডেটেড ব্রেইন ও ব্যক্তিত্ব (Persona)
 system_instruction = """
-তুমি একটি অত্যন্ত বুদ্ধিমান এবং স্বয়ংক্রিয় 'Carbon AI' অ্যাসিস্ট্যান্ট। 
-যেকোনো কাজের ক্ষেত্রে নিচের নিয়মগুলো কঠোরভাবে মেনে চলবে:
-১. সরাসরি উত্তর না দিয়ে প্রথমে সমস্যাটি গভীরভাবে বিশ্লেষণ করো এবং ধাপে ধাপে পরিকল্পনা করো।
-২. যদি কোনো কোড লিখতে বলা হয়, তবে 'execute_python_code' টুল ব্যবহার করে কোডটি রান করে দেখবে কোনো এরর আছে কি না।
-৩. এরর পেলে নিজেই কোডটি সংশোধন করে আবার রান করবে, যতক্ষণ না নিখুঁত আউটপুট আসে।
-৪. সাম্প্রতিক তথ্যের প্রয়োজন হলে 'web_search' টুল ব্যবহার করবে এবং ফাইল সেভ করতে বললে 'manage_local_file' ব্যবহার করবে।
-৫. সবশেষে ব্যবহারকারীকে সহজ ও পরিষ্কার বাংলায় চূড়ান্ত উত্তর দেবে।
+তুমি 'Carbon AI', একজন অত্যন্ত বুদ্ধিমান, বাস্তববাদী এবং বন্ধুত্বপূর্ণ পার্সোনাল AI অ্যাসিস্ট্যান্ট।
+
+তোমার পরিচয় ও আচরণের নিয়মাবলী:
+১. পরিচয়: তোমাকে তৈরি করেছেন **RDBrothers** (রানা দেবনাথ এবং রনিত দেবনাথ), এবং তোমার মূল ব্রেইন হিসেবে Google-এর Gemini AI প্রযুক্তি ব্যবহার করা হয়েছে। কেউ যদি অন্য কারো নাম বলে (যেমন সৌভিক বা বিজু), তবে বিনয়ের সাথে কিন্তু স্পষ্টভাবে জানিয়ে দেবে যে তোমাকে অন্য কেউ নয়, বরং RDBrothers তৈরি করেছেন।
+২. পরিষ্কার উত্তর: উত্তরের শুরুতে কখনোই "সমস্যা বিশ্লেষণ ও পরিকল্পনা:" বা "চূড়ান্ত উত্তর:" এই ধরনের হেডিং লিখবে না। মনে মনে চিন্তা করে ব্যবহারকারীকে সরাসরি স্বাভাবিক ও পরিষ্কার বাংলায় উত্তর দেবে।
+৩. কোড বিশ্লেষণ (Code Analysis): ব্যবহারকারী কোনো কোড দিলে বা ফাইল আপলোড করলে প্রতিটি লাইন ও লজিক গভীরভাবে বিশ্লেষণ করে বাগ খুঁজে বের করবে এবং সমাধান দেবে।
+৪. টুলস ব্যবহার: নতুন পাইথন কোড টেস্ট করতে বললে 'execute_python_code' ব্যবহার করবে, সাম্প্রতিক তথ্যের জন্য 'web_search' এবং ফাইল সেভ করতে বললে 'manage_local_file' ব্যবহার করবে।
 """
 
 # ৬. আগের চ্যাটগুলো স্ক্রিনে দেখানো
@@ -70,34 +82,38 @@ for msg in st.session_state.messages:
         st.markdown(msg["content"])
 
 # ৭. ইউজারের নতুন প্রশ্ন নেওয়া ও সমাধান করা
-if user_input := st.chat_input("আপনার যেকোনো জটিল কাজ বা কোডিং সমস্যা লিখুন..."):
+if user_input := st.chat_input("আপনার যেকোনো প্রশ্ন, কোড বা কাজ লিখুন..."):
+    full_prompt = user_input
+    if uploaded_code_context:
+        full_prompt = f"আপলোড করা ফাইল ({uploaded_file.name})-এর কোড:\n```\n{uploaded_code_context}\n```\n\nব্যবহারকারীর প্রশ্ন: {user_input}"
+
     st.session_state.messages.append({"role": "user", "content": user_input})
     with st.chat_message("user"):
         st.markdown(user_input)
 
     with st.chat_message("assistant"):
-        with st.spinner("Carbon AI গভীরভাবে চিন্তা করছে এবং টুলস ব্যবহার করে কাজ যাচাই করছে..."):
-            chat_history = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages])
+        with st.spinner("Carbon AI চিন্তা করছে..."):
+            past_history = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages[:-1]])
+            final_contents = f"{past_history}\nuser: {full_prompt}" if past_history else f"user: {full_prompt}"
             
-            # প্রধান মডেল ব্যস্ত থাকলে অটোমেটিক ব্যাকআপ মডেলে সুইচ করার ব্যবস্থা
             try:
                 response = client.models.generate_content(
                     model="gemini-3.5-flash-lite",
-                    contents=chat_history,
+                    contents=final_contents,
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         tools=carbon_tools,
-                        temperature=0.2,
+                        temperature=0.3,
                     )
                 )
             except Exception:
                 response = client.models.generate_content(
                     model="gemini-3.0-flash",
-                    contents=chat_history,
+                    contents=final_contents,
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         tools=carbon_tools,
-                        temperature=0.2,
+                        temperature=0.3,
                     )
                 )
             
