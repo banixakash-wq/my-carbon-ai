@@ -6,14 +6,7 @@ from google import genai
 from google.genai import types
 
 # ১. আপনার ফ্রী API Key এখানে বসান
-API_KEY = os.environ.get("GEMINI_API_KEY")
-if not API_KEY:
-    try:
-        API_KEY = st.secrets["GEMINI_API_KEY"]
-    except Exception:
-        st.error("API Key পাওয়া যায়নি! Settings-এ GEMINI_API_KEY সেট করুন।")
-        st.stop()
-
+API_KEY = os.environ.get("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY")
 # ২. ওয়েব ইন্টারফেস সেটআপ
 st.set_page_config(page_title="Personal Carbon AI", page_icon="🧠", layout="wide")
 st.title("🧠 আমার পার্সোনাল Carbon AI")
