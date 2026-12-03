@@ -15,26 +15,6 @@ client = genai.Client(api_key=API_KEY)
 st.set_page_config(page_title="Personal Carbon AI", page_icon="🧠", layout="wide")
 st.title("🧠 আমার পার্সোনাল Carbon AI")
 
-# সাইডবারে কোড ফাইল ও ছবি আপলোড করার অপশন
-with st.sidebar:
-    st.header("📂 ফাইল ও ছবি আপলোড")
-    uploaded_file = st.file_uploader(
-        "বিশ্লেষণের জন্য কোড ফাইল বা ছবি দিন", 
-        type=["py", "js", "html", "css", "json", "txt", "cpp", "java", "ts", "jpg", "jpeg", "png", "webp"]
-    )
-    uploaded_code_context = ""
-    pil_image = None
-    
-    if uploaded_file is not None:
-        # আপলোড করা ফাইলটি ছবি নাকি কোড ফাইল তা অটোমেটিক চেক করা
-        if uploaded_file.type.startswith("image/"):
-            pil_image = Image.open(uploaded_file)
-            st.image(pil_image, caption=f"ছবি: {uploaded_file.name}", use_container_width=True)
-            st.success(f"ছবি '{uploaded_file.name}' লোড হয়েছে!")
-        else:
-            uploaded_code_context = uploaded_file.read().decode("utf-8", errors="ignore")
-            st.success(f"ফাইল '{uploaded_file.name}' লোড হয়েছে!")
-
 # ৩. মেমোরি (চ্যাট হিস্ট্রি সংরক্ষণ)
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -90,22 +70,52 @@ for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
-# ৭. ইউজারের নতুন প্রশ্ন নেওয়া ও সমাধান করা
-if user_input := st.chat_input("আপনার যেকোনো প্রশ্ন, কোড বা কাজ লিখুন..."):
-    full_prompt = user_input
-    if uploaded_code_context:
-        full_prompt = f"আপলোড করা ফাইল ({uploaded_file.name})-এর কোড:\n```\n{uploaded_code_context}\n```\n\nব্যবহারকারীর প্রশ্ন: {user_input}"
+# ৭. চ্যাট বক্সের ভেতরেই টেক্সট, ফাইল এবং ছবি একসাথে নেওয়া (Gemini-র মতো ইন্টারফেস)
+prompt_data = st.chat_input(
+    "আপনার প্রশ্ন লিখুন অথবা ফাইল/ছবি অ্যাটাচ করুন...",
+    accept_file=True,
+    file_type=["py", "js", "html", "css", "json", "txt", "cpp", "java", "ts", "jpg", "jpeg", "png", "webp"]
+)
 
-    st.session_state.messages.append({"role": "user", "content": user_input})
+if prompt_data:
+    user_text = prompt_data.text
+    uploaded_files = prompt_data.files
+    
+    uploaded_code_context = ""
+    pil_image = None
+    attached_names = []
+
+    # অ্যাটাচ করা ফাইল বা ছবি প্রসেস করা
+    if uploaded_files:
+        for file in uploaded_files:
+            attached_names.append(file.name)
+            if file.type.startswith("image/"):
+                pil_image = Image.open(file)
+            else:
+                code_text = file.read().decode("utf-8", errors="ignore")
+                uploaded_code_context += f"\n--- ফাইল: {file.name} ---\n```\n{code_text}\n```\n"
+
+    # ইউজারের মেসেজ এবং অ্যাটাচমেন্ট চ্যাট স্ক্রিনে দেখানো
+    display_text = user_text if user_text else "ফাইল/ছবি বিশ্লেষণ করুন।"
+    if attached_names:
+        display_text += f"\n\n📎 *সংযুক্ত ফাইল:* `{', '.join(attached_names)}`"
+
+    st.session_state.messages.append({"role": "user", "content": display_text})
     with st.chat_message("user"):
-        st.markdown(user_input)
+        st.markdown(display_text)
+        if pil_image is not None:
+            st.image(pil_image, width=300)
+
+    # AI-এর জন্য চূড়ান্ত প্রম্পট তৈরি করা
+    full_prompt = user_text if user_text else "আপলোড করা ফাইল বা ছবিটি নিখুঁতভাবে বিশ্লেষণ করে বিস্তারিত বলো।"
+    if uploaded_code_context:
+        full_prompt = f"{uploaded_code_context}\nব্যবহারকারীর প্রশ্ন: {full_prompt}"
 
     with st.chat_message("assistant"):
         with st.spinner("Carbon AI নিখুঁতভাবে বিশ্লেষণ করছে..."):
             past_history = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages[:-1]])
             text_payload = f"{past_history}\nuser: {full_prompt}" if past_history else f"user: {full_prompt}"
             
-            # ছবি থাকলে টেক্সট ও ছবি একসাথে পাঠানো হবে, নাহলে শুধু টেক্সট
             if pil_image is not None:
                 final_contents = [text_payload, pil_image]
             else:
