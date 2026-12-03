@@ -1,7 +1,7 @@
 import os
 import subprocess
 import streamlit as st
-from duckduckgo_search import DDGS
+from ddgs import DDGS
 from google import genai
 from google.genai import types
 
