@@ -1,4 +1,9 @@
-google-genai
-ddgs
-streamlit
+
+streamlit>=1.43.0
+google-genai>=1.10.0
 pillow
+ddgs
+python-docx
+openpyxl
+fpdf2
+matplotlib
