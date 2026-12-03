@@ -6,3 +6,4 @@ python-docx
 openpyxl
 fpdf2
 matplotlib
+delta_rest_client
