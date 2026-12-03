@@ -7,6 +7,7 @@ from google.genai import types
 
 # ১. আপনার ফ্রী API Key এখানে বসান
 API_KEY = st.secrets["GEMINI_API_KEY"]
+API_KEY = os.environ.get("GEMINI_API_KEY")
 client = genai.Client(api_key=API_KEY)
 
 # ২. ওয়েব ইন্টারফেস সেটআপ
