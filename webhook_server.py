@@ -374,9 +374,10 @@ def wa_download_media(media_id: str, fallback_ext: str = ".bin") -> tuple[bytes,
 
 def wa_send_text(to_phone: str, text: str) -> None:
     if not WHATSAPP_ACCESS_TOKEN or not WHATSAPP_PHONE_NUMBER_ID:
+        print("WA ERROR: Missing token or phone number ID", flush=True)
         return
     for part in split_message(text, 3900):
-        httpx.post(
+        res = httpx.post(
             f"{WA_GRAPH_BASE}/{WHATSAPP_PHONE_NUMBER_ID}/messages",
             headers={**wa_headers(), "Content-Type": "application/json"},
             json={
@@ -387,6 +388,7 @@ def wa_send_text(to_phone: str, text: str) -> None:
             },
             timeout=20.0,
         )
+        print(f"WA SEND STATUS: {res.status_code} | {res.text}", flush=True)
 
 
 def wa_send_artifacts(to_phone: str, artifacts: list) -> None:
@@ -553,7 +555,7 @@ app = FastAPI(title="Carbon AI Pro Bridge", lifespan=lifespan)
 
 
 @app.get("/")
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check():
     return {
         "status": "ok",
